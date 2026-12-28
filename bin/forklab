@@ -10,13 +10,14 @@
 #   bin/forklab demo              # Full experiment (Stage 1 + Stage 2)
 #   bin/forklab demo --stage1     # Stage 1 only (predict outage)
 #   bin/forklab cleanup           # Remove all tracked resources
-#   bin/forklab report            # Regenerate HTML from last results.json
+#   bin/forklab report            # Regenerate HTML from last report.json
 
 require "json"
 require "open3"
 require "securerandom"
 require "fileutils"
 require "time"
+require "cgi"
 
 module Forklab
   VERSION = "0.2.0"
@@ -31,589 +32,585 @@ module Forklab
     cmd = ["vx", *args]
     cmd << "--json" if json
     stdout, stderr, status = Open3.capture3(env, *cmd)
-    raise "vx #{args.join(' ')} failed: #{stderr}" unless status.success?
+    raise "vx #{args.first(3).join(' ')} failed: #{stderr}" unless status.success?
     json ? JSON.parse(stdout) : stdout
   end
 
-  def self.vx_exec(machine_id, *command)
-    env = { "VIRTAX_API" => ENV["VIRTAX_API"], "VIRTAX_API_KEY" => ENV["VIRTAX_API_KEY"] }
-    stdout, stderr, status = Open3.capture3(env, "vx", "machine", "exec", machine_id, "--", *command)
-    raise "vx exec failed: #{stderr}" unless status.success?
-    stdout
+  def self.vx_exec(id, *command)
+    vx("machine", "exec", id, "--", *command, json: false)
   end
-
-  # --- Resource manifest ---
 
   def self.manifest
     FileUtils.mkdir_p(File.dirname(MANIFEST_PATH))
     @manifest ||= File.exist?(MANIFEST_PATH) ? JSON.parse(File.read(MANIFEST_PATH)) : { "resources" => [] }
   end
 
-  def self.track_resource(type, id)
-    manifest["resources"] << { "type" => type, "id" => id, "created_at" => Time.now.to_i }
-    File.write(MANIFEST_PATH, JSON.pretty_generate(manifest))
+  def self.save_manifest
+    tmp = "#{MANIFEST_PATH}.#{$$}"
+    File.write(tmp, JSON.pretty_generate(manifest))
+    File.rename(tmp, MANIFEST_PATH)
+  end
+
+  def self.track_resource(type, id, disk: nil)
+    items = manifest.fetch("resources")
+    # Transfer ownership only after create succeeds. Unattached copies remain tracked.
+    items.delete_if { |r| r["type"] == "disk" && r["id"] == disk } if disk
+    items << { "type" => type, "id" => id, "created_at" => Time.now.to_i, "boot_disk" => disk }.compact
+    save_manifest
+    id
   end
 
   def self.cleanup
-    puts "Cleaning up tracked resources..."
-    manifest["resources"].reverse_each do |resource|
-      type, id = resource["type"], resource["id"]
+    items = manifest.fetch("resources")
+    # Older manifests recorded each copied boot disk immediately before its VM.
+    # Retain ownership on the VM even if removal has to be retried.
+    items.each_cons(2) do |disk, vm|
+      next unless disk["type"] == "disk" && vm["type"] == "machine"
+      vm["boot_disk"] ||= disk["id"]
+    end
+    owned = items.map { |r| r["boot_disk"] if r["type"] == "machine" }.compact
+    items.delete_if { |r| r["type"] == "disk" && owned.include?(r["id"]) }
+    save_manifest
+    items.reverse.each do |resource|
+      type, id = resource.values_at("type", "id")
       begin
         case type
         when "machine"
-          vx("machine", "stop", id, json: false) rescue nil
-          vx("machine", "remove", id, "--disks", "all", json: false) rescue nil
-        when "point" then vx("point", "remove", id, json: false) rescue nil
-        when "network" then vx("network", "remove", id, json: false) rescue nil
-        when "disk" then vx("disk", "remove", id, json: false) rescue nil
+          begin
+            vx("machine", "stop", id, "--wait", json: false)
+          rescue StandardError => e
+            warn "Stop failed for #{id}, trying removal anyway: #{e.message}"
+          end
+          vx("machine", "remove", id, "--disks", "all", json: false)
+        when "point", "network", "disk"
+          vx(type, "remove", id, json: false)
+        else
+          raise "Unknown resource type #{type}"
         end
-        puts "  Removed #{type}: #{id}"
-      rescue => e
-        puts "  Failed #{type} #{id}: #{e.message}"
+      rescue StandardError => e
+        warn "Failed to remove #{type} #{id}: #{e.message}"
+        next
       end
+      items.delete(resource)
+      save_manifest
+      puts "Removed #{type} #{id}"
     end
-    File.write(MANIFEST_PATH, JSON.pretty_generate({ "resources" => [] }))
-    @manifest = nil
-    puts "Cleanup complete."
+    if items.empty?
+      puts "Cleanup complete."
+      true
+    else
+      warn "Cleanup incomplete. Remaining resources:"
+      items.each { |r| warn "  #{r['type']} #{r['id']}" }
+      false
+    end
   end
 
-  # --- HTML Report Generator ---
+  def self.graph_verdict(branch)
+    source, fork = branch.values_at("source_graph", "fork_graph")
+    return "Unknown" unless source && !source.empty? && fork
+    source == fork ? "Preserved" : "Lost"
+  end
+
+  def self.verdict(report)
+    branches = report.fetch("branches").to_h { |b| [b["name"], b] }
+    disk, ordinary, guarded = branches.values_at("disk-only", "ordinary", "guarded")
+    return "Inconclusive — incomplete experiment" unless disk && ordinary && guarded
+    return "Inconclusive — ordinary fork did not reproduce the source locks" unless graph_verdict(ordinary) == "Preserved"
+    result = ordinary.fetch("result")
+    return "Inconclusive — no verified reader outage" unless result["status"] == "BLOCKED" && result["reader"] == "BLOCKED"
+
+    details = ["UNSAFE — the queued migration blocked an unrelated read."]
+    if graph_verdict(disk) == "Lost" && disk.dig("result", "status") == "APPLIED"
+      details << "Disk-only restore missed the outage."
+    end
+    if graph_verdict(guarded) == "Preserved" && guarded.dig("result", "status") == "DEFERRED" && guarded.dig("result", "reader") == "OK"
+      details << "NOWAIT deferred and the read succeeded."
+    end
+    details.join(" ")
+  end
 
   def self.generate_html_report(results, output_path)
-    branches = results["branches"] || []
-    stage2 = results["stage2_branches"] || []
-
-    html = <<~HTML
-      <!DOCTYPE html>
-      <html>
-      <head>
-        <title>ForkLab — #{results['experiment']}</title>
-        <style>
-          body { font-family: -apple-system, sans-serif; max-width: 1100px; margin: 0 auto; padding: 2rem; background: #0d1117; color: #c9d1d9; }
-          h1 { color: #58a6ff; font-size: 1.8rem; }
-          h2 { color: #8b949e; border-bottom: 1px solid #30363d; padding-bottom: 0.5rem; margin-top: 2rem; }
-          .verdict { background: #161b22; border: 1px solid #30363d; border-radius: 8px; padding: 1.5rem; margin: 1.5rem 0; }
-          .verdict.unsafe { border-color: #f85149; }
-          .verdict.safe { border-color: #3fb950; }
-          table { width: 100%; border-collapse: collapse; margin: 1rem 0; }
-          th, td { padding: 0.75rem 1rem; text-align: left; border-bottom: 1px solid #30363d; }
-          th { color: #8b949e; font-weight: 600; font-size: 0.85rem; text-transform: uppercase; }
-          .pass { color: #3fb950; font-weight: 600; }
-          .fail { color: #f85149; font-weight: 600; }
-          .warn { color: #d29922; font-weight: 600; }
-          .metric { font-family: 'SF Mono', monospace; font-size: 0.9rem; }
-          .bar-container { background: #21262d; border-radius: 4px; height: 8px; margin-top: 4px; }
-          .bar { height: 8px; border-radius: 4px; }
-          .bar-blocked { background: #f85149; }
-          .bar-applied { background: #3fb950; }
-          .bar-deferred { background: #d29922; }
-          .footer { margin-top: 3rem; padding-top: 1rem; border-top: 1px solid #30363d; color: #8b949e; font-size: 0.85rem; }
-          .pid-badge { display: inline-block; background: #21262d; padding: 2px 8px; border-radius: 4px; font-family: monospace; font-size: 0.8rem; margin: 2px; }
-        </style>
-      </head>
-      <body>
-        <h1>ForkLab</h1>
-        <p style="color: #8b949e;">#{results['experiment']} — #{results['timestamp']}</p>
-      HTML
-
-    # Verdict banner
-    disk = branches.find { |b| b["name"] == "disk-only" }&.dig("result") || {}
-    ordinary = branches.find { |b| b["name"] == "ordinary" }&.dig("result") || {}
-    guarded = branches.find { |b| b["name"] == "guarded" }&.dig("result") || {}
-
-    unsafe = disk["status"] == "APPLIED" && ordinary["status"] == "BLOCKED"
-    verdict_class = unsafe ? "unsafe" : "safe"
-    verdict_text = unsafe ? "Migration is UNSAFE under captured workload" : "Migration appears safe"
-    verdict_detail = unsafe ?
-      "Disk-only restore missed the outage. Memory fork caught it. Guarded migration safely deferred." :
-      "All branches completed without blocking."
-
-    html += <<~HTML
-      <div class="verdict #{verdict_class}">
-        <strong style="font-size: 1.1rem;">#{verdict_text}</strong>
-        <p style="margin: 0.5rem 0 0 0; color: #8b949e;">#{verdict_detail}</p>
-      </div>
-
-      <h2>Stage 1: Predict the Outage</h2>
-      <table>
-        <thead><tr><th>Branch</th><th>Migration</th><th>Duration</th><th>Blocked</th><th>Lock Graph</th><th>Result</th></tr></thead>
-        <tbody>
-    HTML
-
-    branches.each do |b|
-      r = b["result"] || {}
-      status = r["status"] || "UNKNOWN"
-      status_class = { "APPLIED" => "pass", "BLOCKED" => "fail", "DEFERRED" => "warn" }[status] || ""
-      duration = r["duration_ms"] ? "#{r['duration_ms']}ms" : "—"
-      blocked = r["blocked_sessions"] || 0
-      lock_preserved = b["name"] == "disk-only" ? "Lost" : "Preserved"
-      lock_class = b["name"] == "disk-only" ? "fail" : "pass"
-
-      html += <<~HTML
-        <tr>
-          <td><strong>#{b['name']}</strong></td>
-          <td class="metric">#{duration}</td>
-          <td class="metric">#{blocked} sessions</td>
-          <td class="#{lock_class}">#{lock_preserved}</td>
-          <td class="#{status_class}">#{status}</td>
-          <td><div class="bar-container"><div class="bar bar-#{status.downcase}" style="width: #{status == 'BLOCKED' ? 100 : status == 'DEFERRED' ? 30 : 10}%"></div></div></td>
-        </tr>
-      HTML
-    end
-
-    html += "</tbody></table>"
-
-    # Stage 2
-    unless stage2.empty?
-      html += <<~HTML
-        <h2>Stage 2: Recovery Strategies</h2>
-        <p style="color: #8b949e;">Captured mid-outage. Each fork tries a different recovery action.</p>
-        <table>
-          <thead><tr><th>Strategy</th><th>Recovery Time</th><th>Checkout</th><th>Failed Requests</th><th>Result</th></tr></thead>
-          <tbody>
-      HTML
-
-      stage2.each do |b|
-        r = b["result"] || {}
-        html += <<~HTML
-          <tr>
-            <td><strong>#{b['name']}</strong></td>
-            <td class="metric">#{r['recovery_time_ms'] || '—'}ms</td>
-            <td>#{r['checkout_status'] || '—'}</td>
-            <td class="metric">#{r['failed_requests'] || 0}</td>
-            <td class="#{r['status'] == 'RECOVERED' ? 'pass' : 'warn'}">#{r['status'] || '—'}</td>
-          </tr>
-        HTML
+    escape = ->(value) { CGI.escapeHTML((value || "—").to_s) }
+    table = lambda do |branches, recovery|
+      headers = recovery ? ["Strategy", "Recovery time (ms)", "Checkout"] :
+                           ["Branch", "End-to-end latency (ms)", "Reader"]
+      headers += ["Blocked sessions", "Lock graph", "Result", "Error"]
+      rows = branches.map do |b|
+        r = b.fetch("result")
+        cells = recovery ? [b["name"], r["recovery_time_ms"], r["checkout_status"]] :
+                           [b["name"], r["duration_ms"], r["reader"]]
+        cells += [r["blocked_sessions"], graph_verdict(b), r["status"], r["error"]]
+        "<tr>" + cells.map { |c| "<td>#{escape.call(c)}</td>" }.join + "</tr>"
       end
-
-      html += "</tbody></table>"
+      "<table><tr>" + headers.map { |h| "<th>#{h}</th>" }.join + "</tr>" + rows.join + "</table>"
     end
-
-    # Key insight
-    html += <<~HTML
-      <h2>Why This Matters</h2>
-      <div class="verdict">
-        <p><strong>Disk-level snapshots</strong> (pg_basebackup, ZFS, Neon branches) capture data at rest.
-        They miss in-flight transactions, held locks, and lock wait queues.</p>
-        <p><strong>Virtax memory-level forks</strong> capture the entire machine state — memory, disk, CPU.
-        The fork preserves the exact lock graph: same backend PIDs, same granted/ungranted locks,
-        same blocked queries.</p>
-        <p style="color: #58a6ff;"><strong>Every other tool tests against a corpse. ForkLab tests against a living system.</strong></p>
-      </div>
-
-      <div class="footer">
-        ForkLab #{VERSION} · Virtax Holiday Hackathon 2026 ·
-        Built on <a href="https://virtax.dev" style="color: #58a6ff;">Virtax</a>
-      </div>
-      </body>
-      </html>
+    recovery = results.fetch("stage2_branches", [])
+    html = <<~HTML
+      <!doctype html>
+      <html lang="en"><head><meta charset="utf-8"><title>ForkLab</title>
+      <style>
+        body { font: 16px system-ui; max-width: 1150px; margin: auto; padding: 2rem; background: #0d1117; color: #c9d1d9 }
+        h1, th { color: #58a6ff } strong { color: #ffbf69 }
+        table { width: 100%; border-collapse: collapse }
+        td, th { text-align: left; padding: .8rem; border-bottom: 1px solid #30363d }
+      </style></head><body>
+      <h1>ForkLab</h1>
+      <p>#{escape.call(results["experiment"])} · #{escape.call(results["timestamp"])}</p>
+      <p>Migration column <code>#{escape.call(results["column"])}</code></p>
+      <strong>#{escape.call(verdict(results))}</strong>
+      <h2>Stage 1 · Migration safety</h2>
+      <p>Migration latency includes Virtax CLI overhead. Blocked sessions count distinct waiters on orders at observation time.</p>
+      #{table.call(results.fetch("branches"), false)}
+      #{unless recovery.empty?
+          "<h2>Stage 2 · Recovery</h2>" + table.call(recovery, true)
+        end}
+      <p>Lock graphs compare the source immediately before capture with each fork before intervention.</p>
+      </body></html>
     HTML
-
     File.write(output_path, html)
     output_path
   end
 
-  # --- Experiment runner ---
+  class SqlFailure < StandardError
+    attr_reader :state
+
+    def initialize(state, message)
+      @state = state
+      super(message)
+    end
+  end
 
   class Experiment
     attr_reader :resources
 
+    GRAPH = <<~SQL
+      SELECT coalesce(json_agg(g), '[]'::json) FROM (
+        SELECT a.pid, a.application_name, l.locktype, l.mode, l.granted,
+               l.relation::regclass::text AS relation,
+               pg_blocking_pids(a.pid) AS blockers
+        FROM pg_stat_activity a
+        JOIN pg_locks l ON l.pid = a.pid
+        WHERE a.datname = 'testdb' AND a.pid <> pg_backend_pid()
+          AND l.relation = 'orders'::regclass
+        ORDER BY a.pid, l.mode
+      ) g
+    SQL
+    READ = "SELECT * FROM orders WHERE id = 2"
+    PSQL = %w[psql -X -qAt -v ON_ERROR_STOP=1 -v VERBOSITY=verbose -U postgres].freeze
+
     def initialize(stage1_only: false)
       @stage1_only = stage1_only
-      @resources = { network_id: nil, source_machine_id: nil, point_id: nil, stage2_point_id: nil, branches: [], stage2_branches: [] }
+      @resources = { branches: [], stage2_branches: [] }
     end
 
     def run
-      log "=== ForkLab: Migration safety experiment ==="
-      log ""
+      source = setup
+      @column = %w[fulfillment_note priority_shipping].find { |c| !column?(source, c) }
+      @column ||= "forklab_#{SecureRandom.hex(6)}"
+      @alter = "ALTER TABLE orders ADD COLUMN #{@column} TEXT"
+      raise "Missing checkout or reader row" unless sql(source, "SELECT count(*) FROM orders WHERE id IN (1,2)") == "2"
 
-      setup_from_golden
-      create_lock_contention
-      capture_point
-      run_stage1_branches
-      run_stage2_branches unless @stage1_only
+      checkout = launch(source, "checkout", "BEGIN; SELECT * FROM orders WHERE id = 1 FOR UPDATE; SELECT pg_sleep(900); COMMIT")
+      graph = poll(15) do
+        raise "Checkout exited early" if completed(checkout)
+        locks = graph_on(source)
+        locks if checkout_lock(locks) && blocked(locks).zero?
+      end
+      raise "Checkout lock unavailable" unless graph
+      point = capture(source, "A")
+      immediate(branch(point, graph, "disk-only", cold: true), false)
+      immediate(branch(point, graph, "guarded"), true)
+      ordinary(branch(point, graph, "ordinary"))
       generate_report
+      (@resources[:branches] + @resources[:stage2_branches]).none? do |b|
+        %w[FAILED STILL_BLOCKED].include?(b[:result][:status])
+      end
     ensure
-      log ""
-      log "Resources tracked. Run 'bin/forklab cleanup' to remove."
+      puts "Run 'bin/forklab cleanup' to remove tracked resources."
     end
 
     private
 
-    def setup_from_golden
-      log "[1/6] Setting up from golden image..."
+    def now
+      Process.clock_gettime(Process::CLOCK_MONOTONIC)
+    end
 
-      # Use pre-captured golden point if available
-      if File.exist?(Forklab::GOLDEN_POINT_PATH)
-        @resources[:golden_point_id] = File.read(Forklab::GOLDEN_POINT_PATH).strip
-        @resources[:network_id] = File.read(Forklab::GOLDEN_NET_PATH).strip if File.exist?(Forklab::GOLDEN_NET_PATH)
-        log "  Golden point: #{@resources[:golden_point_id]}"
+    def elapsed(start)
+      ((now - start) * 1000).round(1)
+    end
 
-        # Fork from golden point to create source machine
-        point = Forklab.vx("point", "get", @resources[:golden_point_id])
-        boot_disk = point["disks"].find { |d| d["name"] == "boot" }["disk"]
+    def poll(seconds)
+      deadline = now + seconds
+      loop do
+        value = yield
+        remaining = deadline - now
+        return nil if remaining <= 0
+        return value if value
+        sleep [0.1, remaining].min
+      end
+    end
 
-        copy = Forklab.vx("disk", "copy", boot_disk, "--name", "forklab-src-#{SecureRandom.hex(4)}")
-        copy_id = copy["id"]
-        Forklab.track_resource("disk", copy_id)
-        Forklab.vx("disk", "wait", copy_id, json: false)
+    def setup
+      if File.exist?(GOLDEN_POINT_PATH)
+        @network = File.read(GOLDEN_NET_PATH).strip if File.exist?(GOLDEN_NET_PATH)
+        golden = File.read(GOLDEN_POINT_PATH).strip
+      end
+      if @network.to_s.empty?
+        net = Forklab.vx("network", "create", "--name", "forklab-#{SecureRandom.hex(4)}")
+        @network = Forklab.track_resource("network", net.fetch("id"))
+      end
+      id = machine("source", golden)
+      unless golden
+        sql(id, "CREATE DATABASE testdb", database: "postgres")
+        sql(id, "CREATE TABLE orders (id SERIAL PRIMARY KEY, user_id INT, amount DECIMAL, status TEXT DEFAULT 'pending')")
+        sql(id, "INSERT INTO orders (user_id, amount) SELECT random()*1000, random()*100 FROM generate_series(1, 10000)")
+      end
+      id
+    end
 
-        machine = Forklab.vx("machine", "create", copy_id,
-                              "--point", @resources[:golden_point_id],
-                              "--name", "forklab-source",
-                              "--net", "eth0=#{@resources[:network_id]}",
-                              "--wait")
-        @resources[:source_machine_id] = machine["id"]
-        Forklab.track_resource("machine", machine["id"])
-        log "  Source machine: #{machine['id']} (from golden)"
-
-        sleep 2
-        log "  PostgreSQL ready (pre-loaded)"
+    def machine(name, point, cold: false)
+      label = "fl-#{name}-#{SecureRandom.hex(4)}"
+      if point
+        boot = Forklab.vx("point", "get", point).fetch("disks").find { |d| d["name"] == "boot" }
+        disk = Forklab.vx("disk", "copy", boot.fetch("disk"), "--name", label)
       else
-        # Fallback: build from scratch
-        log "  No golden image found, building from scratch..."
-        setup_from_scratch
+        disk = Forklab.vx("disk", "from-image", "docker.io/library/postgres:16-alpine", "--name", label)
+      end
+      copy = Forklab.track_resource("disk", disk.fetch("id"))
+      Forklab.vx("disk", "wait", copy, json: false)
+      options = point && !cold ? ["--point", point] : %w[--cpus 2 --memory 2G --env POSTGRES_PASSWORD=postgres]
+      vm = Forklab.vx("machine", "create", copy, *options, "--name", label, "--net", "eth0=#{@network}", "--wait")
+      id = Forklab.track_resource("machine", vm.fetch("id"), disk: copy)
+      # The image entrypoint starts a temporary socket-only server during init.
+      host = point ? "" : "-h 127.0.0.1"
+      ready = poll(60) do
+        probe = %(pg_isready #{host} -U postgres -d postgres -q || echo "$?")
+        Forklab.vx_exec(id, "sh", "-c", probe).strip.then do |code|
+          raise "pg_isready failed: #{code}" unless ["", "1", "2"].include?(code)
+          code.empty?
+        end
+      end
+      raise "PostgreSQL unavailable on #{id}" unless ready
+      id
+    end
+
+    def capture(id, name)
+      puts "Capturing Point #{name} on #{id}"
+      point = Forklab.vx("machine", "capture", id, "--name", "forklab-#{name.downcase}-#{SecureRandom.hex(4)}")
+      pid = Forklab.track_resource("point", point.fetch("id"))
+      Forklab.vx("point", "wait", pid, json: false)
+      pid
+    end
+
+    def branch(point, graph, name, cold: false, recovery: false)
+      puts "Running #{name}"
+      id = machine(name, point, cold: cold)
+      fork = graph_on(id)
+      data = { name: name, fork_id: id, point_id: point, source_graph: graph, fork_graph: fork,
+               lock_graph_preserved: graph == fork }
+      @resources[recovery ? :stage2_branches : :branches] << data
+      data
+    end
+
+    # Keep psql exit codes and diagnostics inside the guest. The vx process
+    # itself must succeed, even when the SQL statement fails.
+    RUN_SQL = <<~'SH'
+      dir=$1
+      shift
+      "$@" >"$dir/out" 2>"$dir/err"
+      rc=$?
+      printf '%s\n' "$rc" >"$dir/status.tmp" && mv "$dir/status.tmp" "$dir/status"
+    SH
+    READ_SQL = <<~'SH'
+      dir=$1
+      if [ ! -f "$dir/status" ]; then echo running; exit 0; fi
+      cat "$dir/status" || exit 1
+      if [ "$(cat "$dir/status")" = 0 ]; then cat "$dir/out"; else cat "$dir/err"; fi
+    SH
+
+    def decode(response)
+      code, body = response.split("\n", 2)
+      return nil if code == "running"
+      raise "Invalid guest response" unless body && code.match?(/\A\d+\z/)
+      return body.strip if code == "0"
+
+      state = body[/^(?:ERROR|FATAL|PANIC):\s+([A-Z0-9]{5}):/, 1]
+      raise "psql exited #{code}: #{body.strip}" unless state
+      raise SqlFailure.new(state, body.strip)
+    end
+
+    def sql(id, query, database: "testdb", timeout: 10)
+      script = <<~SH
+        dir=$(mktemp -d) || exit 1
+        trap 'rm -rf "$dir"' EXIT
+        set -- "$dir" "$@"
+        ( #{RUN_SQL} ) || exit 1
+        #{READ_SQL}
+      SH
+      response = Forklab.vx_exec(id, "sh", "-c", script, "forklab", "env", "LC_ALL=C",
+                                 "PGOPTIONS=-c statement_timeout=#{timeout * 1000}", *PSQL, "-d", database, "-c", query)
+      decode(response) || raise("Missing psql result")
+    end
+
+    # Guest-local clients survive capture and resume independently on each fork.
+    def launch(id, role, query, timeout: 0)
+      dir = "/tmp/forklab-#{SecureRandom.hex(10)}"
+      script = <<~'SH'
+        mkdir -m 700 "$1" || exit 1
+        dir=$1
+        shift
+        setsid sh -c "$@" </dev/null >"$dir/launcher" 2>&1 &
+      SH
+      Forklab.vx_exec(id, "sh", "-c", script, "forklab", dir, RUN_SQL, "forklab", dir, "env",
+                      "LC_ALL=C", "PGAPPNAME=forklab-#{role}", "PGOPTIONS=-c statement_timeout=#{timeout * 1000}",
+                      *PSQL, "-d", "testdb", "-c", query)
+      [id, dir]
+    end
+
+    def completed(job)
+      id, dir = job
+      decode(Forklab.vx_exec(id, "sh", "-c", READ_SQL, "forklab", dir))
+    end
+
+    def column?(id, name = @column)
+      value = sql(id, <<~SQL)
+        SELECT EXISTS (SELECT FROM pg_attribute WHERE attrelid = 'orders'::regclass
+          AND attname = '#{name}' AND attnum > 0 AND NOT attisdropped)
+      SQL
+      { "t" => true, "f" => false }.fetch(value)
+    end
+
+    def graph_on(id)
+      JSON.parse(sql(id, GRAPH)).each { |row| row.fetch("blockers").sort! }
+    end
+
+    def blocked(graph)
+      graph.reject { |row| row.fetch("granted") }.map { |row| row.fetch("pid") }.uniq.size
+    end
+
+    def checkout_lock(graph)
+      graph.find { |r| r["application_name"] == "forklab-checkout" && r["mode"] == "RowShareLock" && r["granted"] }
+    end
+
+    def waiter(graph, role, mode, blocker)
+      return unless blocker
+      graph.find do |r|
+        r["application_name"] == "forklab-#{role}" && r["mode"] == mode &&
+          !r["granted"] && r.fetch("blockers").include?(blocker.fetch("pid"))
       end
     end
 
-    def setup_from_scratch
-      net = Forklab.vx("network", "create", "--name", "forklab-#{SecureRandom.hex(4)}")
-      @resources[:network_id] = net["id"]
-      Forklab.track_resource("network", net["id"])
-
-      disk = Forklab.vx("disk", "from-image", "docker.io/library/postgres:16-alpine",
-                        "--name", "forklab-boot-#{SecureRandom.hex(4)}")
-      Forklab.track_resource("disk", disk["id"])
-      Forklab.vx("disk", "wait", disk["id"], json: false)
-
-      machine = Forklab.vx("machine", "create", disk["id"],
-                            "--name", "forklab-source", "--cpus", "2", "--memory", "2G",
-                            "--net", "eth0=#{@resources[:network_id]}",
-                            "--env", "POSTGRES_PASSWORD=postgres", "--wait")
-      @resources[:source_machine_id] = machine["id"]
-      Forklab.track_resource("machine", machine["id"])
-
-      wait_for_pg(@resources[:source_machine_id])
-      Forklab.vx_exec(@resources[:source_machine_id], "psql", "-U", "postgres", "-c", "CREATE DATABASE testdb;") rescue nil
-      Forklab.vx_exec(@resources[:source_machine_id], "psql", "-U", "postgres", "-d", "testdb", "-c",
-        "CREATE TABLE IF NOT EXISTS orders (id SERIAL PRIMARY KEY, user_id INT, amount DECIMAL, status TEXT DEFAULT 'pending', fulfillment_note TEXT);")
-      Forklab.vx_exec(@resources[:source_machine_id], "psql", "-U", "postgres", "-d", "testdb", "-c",
-        "INSERT INTO orders (user_id, amount) SELECT random()*1000, random()*100 FROM generate_series(1, 10000) ON CONFLICT DO NOTHING;")
-      log "  Built from scratch"
+    def migration_wait(graph)
+      waiter(graph, "migration", "AccessExclusiveLock", checkout_lock(graph))
     end
 
-    def create_lock_contention
-      log ""
-      log "[2/6] Creating lock contention..."
-      m = @resources[:source_machine_id]
-
-      # Detached checkout transaction holding a row lock
-      Forklab.vx_exec(m, "bash", "-c", <<~BASH)
-        setsid bash -c '
-          psql -U postgres -d testdb -c "
-            BEGIN;
-            SELECT * FROM orders WHERE id = 1 FOR UPDATE;
-            SELECT pg_sleep(120);
-            COMMIT;
-          " < /dev/null > /tmp/checkout.log 2>&1
-        ' &
-        sleep 1
-      BASH
-      sleep 3
-
-      # Detached blocking migration
-      Forklab.vx_exec(m, "bash", "-c", <<~BASH)
-        setsid bash -c '
-          psql -U postgres -d testdb -c "
-            ALTER TABLE orders ADD COLUMN IF NOT EXISTS fulfillment_note TEXT;
-          " < /dev/null > /tmp/migration.log 2>&1
-        ' &
-        sleep 1
-      BASH
-      sleep 3
-
-      # Verify contention
-      blocked = Forklab.vx_exec(m, "psql", "-U", "postgres", "-d", "testdb", "-t", "-A", "-c",
-        "SELECT count(*) FROM pg_locks WHERE NOT granted;")
-      queue = Forklab.vx_exec(m, "psql", "-U", "postgres", "-d", "testdb", "-t", "-A", "-c",
-        "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND datname = 'testdb' AND pid != pg_backend_pid();")
-      log "  Ungranted locks: #{blocked.strip}"
-      log "  Sessions waiting: #{queue.strip}"
+    def outage?(graph)
+      waiter(graph, "reader", "AccessShareLock", migration_wait(graph))
     end
 
-    def capture_point
-      log ""
-      log "[3/6] Capturing point mid-contention..."
-      point = Forklab.vx("machine", "capture", @resources[:source_machine_id],
-                          "--name", "forklab-point-#{SecureRandom.hex(4)}")
-      @resources[:point_id] = point["id"]
-      Forklab.track_resource("point", point["id"])
-      Forklab.vx("point", "wait", point["id"], json: false)
-      log "  Point: #{point['id']} (ready)"
+    def failure(error)
+      { status: "FAILED", sqlstate: error.state, error: error.message }
     end
 
-    def run_stage1_branches
-      log ""
-      log "[4/6] Stage 1: Predict the outage..."
-
-      point = Forklab.vx("point", "get", @resources[:point_id])
-      boot_disk = point["disks"].find { |d| d["name"] == "boot" }["disk"]
-
-      run_disk_only_branch(boot_disk)
-      run_memory_branch(boot_disk, "ordinary", guarded: false)
-      run_memory_branch(boot_disk, "guarded", guarded: true)
+    def classify(error, guarded: false, observed: false)
+      status = if guarded && error.state == "55P03"
+                 "DEFERRED"
+               elsif observed && error.state == "57014" && error.message.include?("canceling statement due to statement timeout")
+                 "BLOCKED"
+               end
+      status ? { status: status, sqlstate: error.state } : failure(error)
     end
 
-    def run_stage2_branches
-      log ""
-      log "[5/6] Stage 2: Recovery strategies..."
-
-      # Capture a second point from the ordinary branch (where outage is happening)
-      ordinary_fork = @resources[:branches].find { |b| b[:name] == "ordinary" }[:fork_id]
-
-      point2 = Forklab.vx("machine", "capture", ordinary_fork,
-                           "--name", "forklab-recovery-#{SecureRandom.hex(4)}")
-      @resources[:stage2_point_id] = point2["id"]
-      Forklab.track_resource("point", point2["id"])
-      Forklab.vx("point", "wait", point2["id"], json: false)
-      log "  Recovery point: #{point2['id']}"
-
-      point = Forklab.vx("point", "get", @resources[:stage2_point_id])
-      boot_disk = point["disks"].find { |d| d["name"] == "boot" }["disk"]
-
-      # Recovery branch 1: Terminate blocking checkout
-      run_recovery_branch(boot_disk, "terminate-checkout") do |fid|
-        # Find and terminate the checkout backend
-        Forklab.vx_exec(fid, "psql", "-U", "postgres", "-d", "testdb", "-c",
-          "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE query LIKE '%FOR UPDATE%' AND pid != pg_backend_pid();")
-      end
-
-      # Recovery branch 2: Cancel the migration
-      run_recovery_branch(boot_disk, "cancel-migration") do |fid|
-        Forklab.vx_exec(fid, "psql", "-U", "postgres", "-d", "testdb", "-c",
-          "SELECT pg_cancel_backend(pid) FROM pg_stat_activity WHERE query LIKE '%ALTER TABLE%' AND pid != pg_backend_pid();")
-      end
+    def verify_column(id, result)
+      present = column?(id)
+      result[:column_present] = present
+      return if present == (result[:status] == "APPLIED")
+      result.merge!(status: "FAILED", error: "Unexpected column state after migration")
     end
 
-    def run_disk_only_branch(boot_disk)
-      log "  Branch: disk-only restore..."
-      copy = Forklab.vx("disk", "copy", boot_disk, "--name", "fl-do-#{SecureRandom.hex(4)}")
-      copy_id = copy["id"]
-      Forklab.track_resource("disk", copy_id)
-      Forklab.vx("disk", "wait", copy_id, json: false)
-
-      machine = Forklab.vx("machine", "create", copy_id,
-                            "--name", "fl-diskonly", "--cpus", "2", "--memory", "2G",
-                            "--net", "eth0=#{@resources[:network_id]}", "--wait")
-      fid = machine["id"]
-      Forklab.track_resource("machine", fid)
-      @resources[:branches] << { name: "disk-only", fork_id: fid }
-
-      wait_for_pg(fid)
-
-      active = Forklab.vx_exec(fid, "psql", "-U", "postgres", "-d", "testdb", "-t", "-A", "-c",
-        "SELECT count(*) FROM pg_stat_activity WHERE query LIKE '%FOR UPDATE%' AND state = 'active' AND pid != pg_backend_pid();")
-      log "    Checkout transactions: #{active.strip} (expected: 0)"
-
-      start = Time.now
+    def immediate(branch, guarded)
+      id = branch[:fork_id]
+      raise "Column already present on #{id}" if column?(id)
+      query = guarded ? "BEGIN; LOCK TABLE orders IN ACCESS EXCLUSIVE MODE NOWAIT; #{@alter}; COMMIT" : @alter
+      start = now
       begin
-        Forklab.vx_exec(fid, "psql", "-U", "postgres", "-d", "testdb", "-c",
-          "ALTER TABLE orders ADD COLUMN IF NOT EXISTS fulfillment_note TEXT;")
-        dur = ((Time.now - start) * 1000).round(1)
-        log "    Migration: APPLIED in #{dur}ms"
-        @resources[:branches].last[:result] = { status: "APPLIED", duration_ms: dur, blocked_sessions: 0 }
-      rescue => e
-        log "    Migration: FAILED — #{e.message}"
-        @resources[:branches].last[:result] = { status: "FAILED", error: e.message }
+        sql(id, query)
+        result = { status: "APPLIED" }
+      rescue SqlFailure => e
+        result = classify(e, guarded: guarded)
       end
-    end
-
-    def run_memory_branch(boot_disk, name, guarded: false)
-      log "  Branch: #{name} (memory fork)..."
-      copy = Forklab.vx("disk", "copy", boot_disk, "--name", "fl-#{name}-#{SecureRandom.hex(4)}")
-      copy_id = copy["id"]
-      Forklab.track_resource("disk", copy_id)
-      Forklab.vx("disk", "wait", copy_id, json: false)
-
-      machine = Forklab.vx("machine", "create", copy_id,
-                            "--point", @resources[:point_id],
-                            "--name", "fl-#{name}",
-                            "--net", "eth0=#{@resources[:network_id]}", "--wait")
-      fid = machine["id"]
-      Forklab.track_resource("machine", fid)
-      @resources[:branches] << { name: name, fork_id: fid }
-
-      sleep 3
-
-      pids = Forklab.vx_exec(fid, "psql", "-U", "postgres", "-d", "testdb", "-t", "-A", "-c",
-        "SELECT string_agg(pid::text, ',') FROM pg_stat_activity WHERE datname = 'testdb';")
-      ungranted = Forklab.vx_exec(fid, "psql", "-U", "postgres", "-d", "testdb", "-t", "-A", "-c",
-        "SELECT count(*) FROM pg_locks WHERE NOT granted;")
-      log "    PIDs: #{pids.strip} | Ungranted locks: #{ungranted.strip}"
-
-      start = Time.now
+      result[:duration_ms] = elapsed(start)
+      branch[:result] = result
+      verify_column(id, result)
+      result[:blocked_sessions] = blocked(graph_on(id))
       if guarded
-        begin
-          Forklab.vx_exec(fid, "psql", "-U", "postgres", "-d", "testdb", "-c",
-            "BEGIN; LOCK TABLE orders IN ACCESS EXCLUSIVE MODE NOWAIT; ALTER TABLE orders ADD COLUMN IF NOT EXISTS fulfillment_note TEXT; COMMIT;")
-          dur = ((Time.now - start) * 1000).round(1)
-          log "    Migration: APPLIED in #{dur}ms"
-          @resources[:branches].last[:result] = { status: "APPLIED", duration_ms: dur }
-        rescue
-          dur = ((Time.now - start) * 1000).round(1)
-          log "    Migration: DEFERRED after #{dur}ms"
-          @resources[:branches].last[:result] = { status: "DEFERRED", duration_ms: dur }
-        end
-      else
-        begin
-          Forklab.vx_exec(fid, "psql", "-U", "postgres", "-d", "testdb", "-c",
-            "SET statement_timeout = '10s'; ALTER TABLE orders ADD COLUMN IF NOT EXISTS fulfillment_note TEXT;")
-          dur = ((Time.now - start) * 1000).round(1)
-          log "    Migration: APPLIED in #{dur}ms"
-          @resources[:branches].last[:result] = { status: "APPLIED", duration_ms: dur }
-        rescue
-          dur = ((Time.now - start) * 1000).round(1)
-          log "    Migration: BLOCKED (timeout #{dur}ms)"
-          @resources[:branches].last[:result] = { status: "BLOCKED", duration_ms: dur }
-        end
+        raise "Reader returned no row" if sql(id, READ, timeout: 3).empty?
+        result[:reader] = "OK"
       end
-
-      blocked = Forklab.vx_exec(fid, "psql", "-U", "postgres", "-d", "testdb", "-t", "-A", "-c",
-        "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND datname = 'testdb' AND pid != pg_backend_pid();")
-      log "    Blocked sessions: #{blocked.strip}"
-      @resources[:branches].last[:result][:blocked_sessions] = blocked.strip.to_i
-      @resources[:branches].last[:result][:backend_pids] = pids.strip
+    rescue SqlFailure => e
+      branch[:result] = failure(e)
     end
 
-    def run_recovery_branch(boot_disk, name)
-      log "  Recovery: #{name}..."
-      copy = Forklab.vx("disk", "copy", boot_disk, "--name", "fl-rec-#{SecureRandom.hex(4)}")
-      copy_id = copy["id"]
-      Forklab.track_resource("disk", copy_id)
-      Forklab.vx("disk", "wait", copy_id, json: false)
+    def ordinary(branch)
+      id = branch[:fork_id]
+      raise "Column already present on #{id}" if column?(id)
+      timeout = @stage1_only ? 10 : 60
+      start = now
+      job = launch(id, "migration", @alter, timeout: timeout)
+      reader = nil
+      observed = false
+      result = graph = nil
+      loop do
+        begin
+          if completed(job)
+            result = { status: "APPLIED" }
+            break
+          end
+        rescue SqlFailure => e
+          result = classify(e, observed: observed)
+          break
+        end
+        raise "Migration client did not finish" if now - start > timeout + 20
+        graph = graph_on(id)
+        observed ||= !!migration_wait(graph)
+        if observed && !reader
+          reader = launch(id, "reader", READ, timeout: timeout + 30)
+        elsif reader && outage?(graph)
+          branch[:outage_graph] = graph
+          break
+        elsif reader && completed(reader)
+          raise "Reader finished without a verified wait"
+        end
+        sleep 0.1
+      end
 
-      machine = Forklab.vx("machine", "create", copy_id,
-                            "--point", @resources[:stage2_point_id],
-                            "--name", "fl-#{name}",
-                            "--net", "eth0=#{@resources[:network_id]}", "--wait")
-      fid = machine["id"]
-      Forklab.track_resource("machine", fid)
+      if branch[:outage_graph]
+        point = capture(id, "B") unless @stage1_only
+        # Observe the original client's timeout independently of recovery work.
+        # Start only after capture so a suspended guest cannot break vx exec.
+        monitor = Thread.new do
+          begin
+            done = poll(timeout + 15) { completed(job) }
+            raise "Missing migration outcome" unless done
+            outcome = { status: "APPLIED" }
+          rescue SqlFailure => e
+            outcome = classify(e, observed: observed)
+          end
+          outcome.merge(duration_ms: elapsed(start))
+        end
+        if point
+          %w[terminate-checkout cancel-migration].each do |name|
+            recovery(branch(point, branch[:outage_graph], name, recovery: true), job, reader)
+          end
+        end
+        result = monitor.value
+      else
+        result[:duration_ms] = elapsed(start)
+      end
+      result[:blocked_sessions] = blocked(branch[:outage_graph] || graph || graph_on(id))
+      if branch[:outage_graph]
+        result[:reader] = "BLOCKED"
+      elsif result[:status] == "BLOCKED"
+        result.merge!(status: "FAILED", error: "Could not verify reader behind migration")
+      end
+      branch[:result] = result
+      verify_column(id, result)
+      if reader
+        data = poll(10) { completed(reader) }
+        raise "Reader did not return row 2" if !data || data.empty?
+        result[:reader_resumed] = true
+      end
+    rescue SqlFailure => e
+      branch[:result] = failure(e)
+    ensure
+      monitor.kill if monitor&.alive?
+    end
 
-      sleep 3
-      start = Time.now
+    def recovery(branch, migration, reader)
+      id = branch[:fork_id]
+      graph = branch[:fork_graph]
+      unless branch[:lock_graph_preserved] && outage?(graph)
+        branch[:result] = { status: "FAILED", error: "Point B lock queue was not reproduced" }
+        return
+      end
+      cancel = branch[:name] == "cancel-migration"
+      target = cancel ? migration_wait(graph) : checkout_lock(graph)
+      action = cancel ? "pg_cancel_backend" : "pg_terminate_backend"
+      query = <<~SQL
+        SELECT #{action}(pid) FROM pg_stat_activity
+        WHERE pid = #{Integer(target.fetch("pid"))} AND datname = 'testdb'
+          AND application_name = '#{target.fetch("application_name")}'
+      SQL
+      start = now
+      unless sql(id, query) == "t"
+        branch[:result] = { status: "FAILED", error: "Backend signal failed" }
+        return
+      end
+      recovered = poll(10) do
+        graph = graph_on(id)
+        blocked(graph).zero?
+      end
+      duration = elapsed(start)
+      preserved = checkout_lock(graph) == checkout_lock(branch[:fork_graph])
+      result = branch[:result] = { status: "STILL_BLOCKED", blocked_sessions: blocked(graph),
+                                   checkout_status: preserved ? "preserved" : "aborted" }
+      return unless recovered
 
-      # Apply recovery action
-      yield fid
-
-      # Measure recovery
-      sleep 2
-      dur = ((Time.now - start) * 1000).round(1)
-
-      blocked = Forklab.vx_exec(fid, "psql", "-U", "postgres", "-d", "testdb", "-t", "-A", "-c",
-        "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND datname = 'testdb' AND pid != pg_backend_pid();").strip.to_i
-
-      checkout = Forklab.vx_exec(fid, "psql", "-U", "postgres", "-d", "testdb", "-t", "-A", "-c",
-        "SELECT count(*) FROM pg_stat_activity WHERE query LIKE '%FOR UPDATE%' AND pid != pg_backend_pid();").strip.to_i
-
-      status = blocked == 0 ? "RECOVERED" : "STILL_BLOCKED"
-      checkout_status = checkout > 0 ? "preserved" : "aborted"
-
-      log "    Recovery: #{dur}ms | Blocked: #{blocked} | Checkout: #{checkout_status}"
-      @resources[:stage2_branches] << {
-        name: name, fork_id: fid,
-        result: { status: status, recovery_time_ms: dur, blocked_sessions: blocked,
-                  checkout_status: checkout_status, failed_requests: blocked }
-      }
+      result[:recovery_time_ms] = duration
+      begin
+        applied = poll(5) { completed([id, migration.last]) }
+        successful = !cancel && applied
+      rescue SqlFailure => e
+        raise unless cancel && e.state == "57014" && e.message.include?("canceling statement due to user request")
+        successful = true
+      end
+      row = poll(5) { completed([id, reader.last]) }
+      if successful && row && !row.empty? && preserved == cancel && column?(id) == !cancel
+        result[:status] = "RECOVERED"
+      else
+        result.merge!(status: "FAILED", error: "Unexpected migration, checkout or reader outcome")
+      end
+    rescue SqlFailure => e
+      branch[:result] = failure(e)
     end
 
     def generate_report
-      log ""
-      log "[6/6] Generating report..."
-
-      report = {
-        experiment: "Migration safety under lock contention",
-        timestamp: Time.now.iso8601,
-        virtax_version: "0.1.25",
-        branches: @resources[:branches].map { |b| { name: b[:name], result: b[:result] } },
-        stage2_branches: @resources[:stage2_branches].map { |b| { name: b[:name], result: b[:result] } }
-      }
-
+      report = @resources.merge(experiment: "Migration safety under lock contention",
+                                timestamp: Time.now.iso8601, column: @column)
       FileUtils.mkdir_p("results")
-      File.write("results/report.json", JSON.pretty_generate(report))
-
-      html_path = Forklab.generate_html_report(report, "results/report.html")
-      log "  JSON: results/report.json"
-      log "  HTML: #{html_path}"
-
-      # Terminal summary
-      log ""
-      log "=== Summary ==="
-      log ""
-      @resources[:branches].each do |b|
-        r = b[:result] || {}
-        log "  #{b[:name].ljust(15)} #{(r[:status] || '?').ljust(10)} #{r[:duration_ms] ? "(#{r[:duration_ms]}ms)" : ''} #{r[:blocked_sessions] ? "— #{r[:blocked_sessions]} blocked" : ''}"
+      json = JSON.pretty_generate(report)
+      File.write("results/report.json", json)
+      html_path = Forklab.generate_html_report(JSON.parse(json), "results/report.html")
+      (@resources[:branches] + @resources[:stage2_branches]).each do |b|
+        r = b.fetch(:result)
+        puts "#{b[:name]} — #{r[:status]} #{r[:error]}"
+        puts "  End-to-end latency #{r[:duration_ms]} ms" if r[:duration_ms]
+        puts "  Recovery #{r[:recovery_time_ms]} ms" if r[:recovery_time_ms]
       end
-
-      unless @resources[:stage2_branches].empty?
-        log ""
-        log "  Stage 2 — Recovery:"
-        @resources[:stage2_branches].each do |b|
-          r = b[:result] || {}
-          log "  #{b[:name].ljust(20)} #{(r[:status] || '?').ljust(15)} #{r[:recovery_time_ms]}ms — checkout #{r[:checkout_status]}"
-        end
-      end
-
-      log ""
-      disk = @resources[:branches].find { |b| b[:name] == "disk-only" }[:result]
-      ordinary = @resources[:branches].find { |b| b[:name] == "ordinary" }[:result]
-      guarded = @resources[:branches].find { |b| b[:name] == "guarded" }[:result]
-
-      if disk[:status] == "APPLIED" && ordinary[:status] == "BLOCKED" && guarded[:status] == "DEFERRED"
-        log "  Verdict: UNSAFE — disk-only missed it, memory fork caught it, guarded deferred safely."
-      end
-    end
-
-    def wait_for_pg(machine_id)
-      30.times do
-        begin
-          Forklab.vx_exec(machine_id, "pg_isready", "-U", "postgres")
-          return
-        rescue
-          sleep 2
-        end
-      end
-      raise "PG not ready on #{machine_id}"
-    end
-
-    def log(msg)
-      puts msg
+      puts Forklab.verdict(JSON.parse(json))
+      puts "Reports saved to results/report.json and #{html_path}"
     end
   end
 end
 
-# --- CLI ---
-
-case ARGV[0]
-when "demo"
-  stage1_only = ARGV.include?("--stage1")
-  Forklab::Experiment.new(stage1_only: stage1_only).run
-when "cleanup"
-  Forklab.cleanup
-when "report"
-  if File.exist?("results/report.json")
-    report = JSON.parse(File.read("results/report.json"))
-    path = Forklab.generate_html_report(report, "results/report.html")
-    puts "HTML report: #{path}"
-  else
-    puts "No results/report.json found. Run 'bin/forklab demo' first."
+if $PROGRAM_NAME == __FILE__
+  begin
+    case ARGV
+    when ["demo"], ["demo", "--stage1"]
+      exit 1 unless Forklab::Experiment.new(stage1_only: ARGV.include?("--stage1")).run
+    when ["cleanup"]
+      exit 1 unless Forklab.cleanup
+    when ["report"]
+      report = JSON.parse(File.read("results/report.json"))
+      puts "HTML report: #{Forklab.generate_html_report(report, 'results/report.html')}"
+    when ["version"]
+      puts "ForkLab #{Forklab::VERSION}"
+    else
+      abort "Usage: bin/forklab demo [--stage1] | cleanup | report | version"
+    end
+  rescue Forklab::SqlFailure => e
+    abort "FAILED — #{e.message}"
+  rescue StandardError => e
+    abort "ERROR — #{e.message}"
   end
-when "version"
-  puts "ForkLab #{Forklab::VERSION}"
-else
-  puts "Usage:"
-  puts "  bin/forklab demo [--stage1]  Run experiment (full or Stage 1 only)"
-  puts "  bin/forklab cleanup          Remove all tracked Virtax resources"
-  puts "  bin/forklab report           Regenerate HTML from last results"
-  puts "  bin/forklab version          Show version"
-  exit 1
 end

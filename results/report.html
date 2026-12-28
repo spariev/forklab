@@ -1,98 +1,18 @@
-<!DOCTYPE html>
-<html>
-<head>
-  <title>ForkLab — Migration safety under lock contention</title>
-  <style>
-    body { font-family: -apple-system, sans-serif; max-width: 1100px; margin: 0 auto; padding: 2rem; background: #0d1117; color: #c9d1d9; }
-    h1 { color: #58a6ff; font-size: 1.8rem; }
-    h2 { color: #8b949e; border-bottom: 1px solid #30363d; padding-bottom: 0.5rem; margin-top: 2rem; }
-    .verdict { background: #161b22; border: 1px solid #30363d; border-radius: 8px; padding: 1.5rem; margin: 1.5rem 0; }
-    .verdict.unsafe { border-color: #f85149; }
-    .verdict.safe { border-color: #3fb950; }
-    table { width: 100%; border-collapse: collapse; margin: 1rem 0; }
-    th, td { padding: 0.75rem 1rem; text-align: left; border-bottom: 1px solid #30363d; }
-    th { color: #8b949e; font-weight: 600; font-size: 0.85rem; text-transform: uppercase; }
-    .pass { color: #3fb950; font-weight: 600; }
-    .fail { color: #f85149; font-weight: 600; }
-    .warn { color: #d29922; font-weight: 600; }
-    .metric { font-family: 'SF Mono', monospace; font-size: 0.9rem; }
-    .bar-container { background: #21262d; border-radius: 4px; height: 8px; margin-top: 4px; }
-    .bar { height: 8px; border-radius: 4px; }
-    .bar-blocked { background: #f85149; }
-    .bar-applied { background: #3fb950; }
-    .bar-deferred { background: #d29922; }
-    .footer { margin-top: 3rem; padding-top: 1rem; border-top: 1px solid #30363d; color: #8b949e; font-size: 0.85rem; }
-    .pid-badge { display: inline-block; background: #21262d; padding: 2px 8px; border-radius: 4px; font-family: monospace; font-size: 0.8rem; margin: 2px; }
-  </style>
-</head>
-<body>
-  <h1>ForkLab</h1>
-  <p style="color: #8b949e;">Migration safety under lock contention — 2026-12-28T10:10:03+00:00</p>
-<div class="verdict unsafe">
-  <strong style="font-size: 1.1rem;">Migration is UNSAFE under captured workload</strong>
-  <p style="margin: 0.5rem 0 0 0; color: #8b949e;">Disk-only restore missed the outage. Memory fork caught it. Guarded migration safely deferred.</p>
-</div>
-
-<h2>Stage 1: Predict the Outage</h2>
-<table>
-  <thead><tr><th>Branch</th><th>Migration</th><th>Duration</th><th>Blocked</th><th>Lock Graph</th><th>Result</th></tr></thead>
-  <tbody>
-<tr>
-  <td><strong>disk-only</strong></td>
-  <td class="metric">17.9ms</td>
-  <td class="metric">0 sessions</td>
-  <td class="fail">Lost</td>
-  <td class="pass">APPLIED</td>
-  <td><div class="bar-container"><div class="bar bar-applied" style="width: 10%"></div></div></td>
-</tr>
-<tr>
-  <td><strong>ordinary</strong></td>
-  <td class="metric">10050.3ms</td>
-  <td class="metric">1 sessions</td>
-  <td class="pass">Preserved</td>
-  <td class="fail">BLOCKED</td>
-  <td><div class="bar-container"><div class="bar bar-blocked" style="width: 100%"></div></div></td>
-</tr>
-<tr>
-  <td><strong>guarded</strong></td>
-  <td class="metric">22.0ms</td>
-  <td class="metric">1 sessions</td>
-  <td class="pass">Preserved</td>
-  <td class="warn">DEFERRED</td>
-  <td><div class="bar-container"><div class="bar bar-deferred" style="width: 30%"></div></div></td>
-</tr>
-</tbody></table><h2>Stage 2: Recovery Strategies</h2>
-<p style="color: #8b949e;">Captured mid-outage. Each fork tries a different recovery action.</p>
-<table>
-  <thead><tr><th>Strategy</th><th>Recovery Time</th><th>Checkout</th><th>Failed Requests</th><th>Result</th></tr></thead>
-  <tbody>
-<tr>
-  <td><strong>terminate-checkout</strong></td>
-  <td class="metric">2183.2ms</td>
-  <td>aborted</td>
-  <td class="metric">0</td>
-  <td class="pass">RECOVERED</td>
-</tr>
-<tr>
-  <td><strong>cancel-migration</strong></td>
-  <td class="metric">2182.3ms</td>
-  <td>preserved</td>
-  <td class="metric">0</td>
-  <td class="pass">RECOVERED</td>
-</tr>
-</tbody></table><h2>Why This Matters</h2>
-<div class="verdict">
-  <p><strong>Disk-level snapshots</strong> (pg_basebackup, ZFS, Neon branches) capture data at rest.
-  They miss in-flight transactions, held locks, and lock wait queues.</p>
-  <p><strong>Virtax memory-level forks</strong> capture the entire machine state — memory, disk, CPU.
-  The fork preserves the exact lock graph: same backend PIDs, same granted/ungranted locks,
-  same blocked queries.</p>
-  <p style="color: #58a6ff;"><strong>Every other tool tests against a corpse. ForkLab tests against a living system.</strong></p>
-</div>
-
-<div class="footer">
-  ForkLab 0.2.0 · Virtax Holiday Hackathon 2026 ·
-  Built on <a href="https://virtax.dev" style="color: #58a6ff;">Virtax</a>
-</div>
-</body>
-</html>
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>ForkLab</title>
+<style>
+  body { font: 16px system-ui; max-width: 1150px; margin: auto; padding: 2rem; background: #0d1117; color: #c9d1d9 }
+  h1, th { color: #58a6ff } strong { color: #ffbf69 }
+  table { width: 100%; border-collapse: collapse }
+  td, th { text-align: left; padding: .8rem; border-bottom: 1px solid #30363d }
+</style></head><body>
+<h1>ForkLab</h1>
+<p>Migration safety under lock contention · 2026-12-28T11:31:16+00:00</p>
+<p>Migration column <code>priority_shipping</code></p>
+<strong>UNSAFE — the queued migration blocked an unrelated read. Disk-only restore missed the outage. NOWAIT deferred and the read succeeded.</strong>
+<h2>Stage 1 · Migration safety</h2>
+<p>Migration latency includes Virtax CLI overhead. Blocked sessions count distinct waiters on orders at observation time.</p>
+<table><tr><th>Branch</th><th>End-to-end latency (ms)</th><th>Reader</th><th>Blocked sessions</th><th>Lock graph</th><th>Result</th><th>Error</th></tr><tr><td>disk-only</td><td>24.0</td><td>—</td><td>0</td><td>Lost</td><td>APPLIED</td><td>—</td></tr><tr><td>guarded</td><td>30.8</td><td>OK</td><td>0</td><td>Preserved</td><td>DEFERRED</td><td>—</td></tr><tr><td>ordinary</td><td>60145.3</td><td>BLOCKED</td><td>2</td><td>Preserved</td><td>BLOCKED</td><td>—</td></tr></table>
+<h2>Stage 2 · Recovery</h2><table><tr><th>Strategy</th><th>Recovery time (ms)</th><th>Checkout</th><th>Blocked sessions</th><th>Lock graph</th><th>Result</th><th>Error</th></tr><tr><td>terminate-checkout</td><td>191.1</td><td>aborted</td><td>0</td><td>Preserved</td><td>RECOVERED</td><td>—</td></tr><tr><td>cancel-migration</td><td>169.3</td><td>preserved</td><td>0</td><td>Preserved</td><td>RECOVERED</td><td>—</td></tr></table>
+<p>Lock graphs compare the source immediately before capture with each fork before intervention.</p>
+</body></html>
