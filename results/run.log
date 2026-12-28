@@ -1,0 +1,20 @@
+Capturing Point A on mch_a1d060971c241952a38c
+Running disk-only
+Running guarded
+Running ordinary
+Capturing Point B on mch_90b454fd44205961203e
+Running terminate-checkout
+Running cancel-migration
+disk-only — APPLIED 
+  End-to-end latency 36.1 ms
+guarded — DEFERRED 
+  End-to-end latency 25.9 ms
+ordinary — BLOCKED 
+  End-to-end latency 60221.8 ms
+terminate-checkout — RECOVERED 
+  Recovery 200.5 ms
+cancel-migration — RECOVERED 
+  Recovery 123.4 ms
+UNSAFE — the queued migration blocked an unrelated read. Disk-only restore missed the outage. NOWAIT deferred and the read succeeded.
+Reports saved to results/report.json and results/report.html
+Run 'bin/forklab cleanup' to remove tracked resources.

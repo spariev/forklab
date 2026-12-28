@@ -2,8 +2,8 @@
   "branches": [
     {
       "name": "disk-only",
-      "fork_id": "mch_533b9964f4c4768acddf",
-      "point_id": "pnt_5ad56fc89918cc46faf4",
+      "fork_id": "mch_d6165e178ce208d1b422",
+      "point_id": "pnt_1b580630a0de0117fdcd",
       "source_graph": [
         {
           "pid": 100,
@@ -23,15 +23,16 @@
       "lock_graph_preserved": false,
       "result": {
         "status": "APPLIED",
-        "duration_ms": 24.0,
+        "duration_ms": 36.1,
         "column_present": true,
-        "blocked_sessions": 0
+        "blocked_sessions": 0,
+        "reader": "OK"
       }
     },
     {
       "name": "guarded",
-      "fork_id": "mch_4d7463a020a3aa3972a8",
-      "point_id": "pnt_5ad56fc89918cc46faf4",
+      "fork_id": "mch_7418a9208a3a8c673584",
+      "point_id": "pnt_1b580630a0de0117fdcd",
       "source_graph": [
         {
           "pid": 100,
@@ -62,7 +63,7 @@
       "result": {
         "status": "DEFERRED",
         "sqlstate": "55P03",
-        "duration_ms": 30.8,
+        "duration_ms": 25.9,
         "column_present": false,
         "blocked_sessions": 0,
         "reader": "OK"
@@ -70,8 +71,8 @@
     },
     {
       "name": "ordinary",
-      "fork_id": "mch_53fafe2c71ae358e9619",
-      "point_id": "pnt_5ad56fc89918cc46faf4",
+      "fork_id": "mch_90b454fd44205961203e",
+      "point_id": "pnt_1b580630a0de0117fdcd",
       "source_graph": [
         {
           "pid": 100,
@@ -137,7 +138,7 @@
       "result": {
         "status": "BLOCKED",
         "sqlstate": "57014",
-        "duration_ms": 60145.3,
+        "duration_ms": 60221.8,
         "blocked_sessions": 2,
         "reader": "BLOCKED",
         "column_present": false,
@@ -148,8 +149,8 @@
   "stage2_branches": [
     {
       "name": "terminate-checkout",
-      "fork_id": "mch_08bde9dd8720c3fab4eb",
-      "point_id": "pnt_85a80314adc8e6fdc184",
+      "fork_id": "mch_e9da6ad41f91189c0c11",
+      "point_id": "pnt_9ceed32a79cb805330e7",
       "source_graph": [
         {
           "pid": 100,
@@ -225,13 +226,13 @@
         "status": "RECOVERED",
         "blocked_sessions": 0,
         "checkout_status": "aborted",
-        "recovery_time_ms": 191.1
+        "recovery_time_ms": 200.5
       }
     },
     {
       "name": "cancel-migration",
-      "fork_id": "mch_e768e36c5ade9bb7239d",
-      "point_id": "pnt_85a80314adc8e6fdc184",
+      "fork_id": "mch_76a938c2dc18d9ce4b49",
+      "point_id": "pnt_9ceed32a79cb805330e7",
       "source_graph": [
         {
           "pid": 100,
@@ -307,11 +308,11 @@
         "status": "RECOVERED",
         "blocked_sessions": 0,
         "checkout_status": "preserved",
-        "recovery_time_ms": 169.3
+        "recovery_time_ms": 123.4
       }
     }
   ],
   "experiment": "Migration safety under lock contention",
-  "timestamp": "2026-12-28T11:31:16+00:00",
+  "timestamp": "2026-12-28T14:16:26+00:00",
   "column": "priority_shipping"
 }

@@ -49,7 +49,7 @@ Everything in this repository was built during the Virtax Holiday Hackathon (Dec
    Fork recovery strategies:
    ┌──────────────────────┐  ┌──────────────────────┐
    │ Terminate checkout   │  │ Cancel migration     │
-   │ Recovery: ~191ms     │  │ Recovery: ~169ms     │
+   │ Recovery: ~200ms     │  │ Recovery: ~123ms     │
    │ Checkout: aborted    │  │ Checkout: preserved  │
    │ Blocked after: 0     │  │ Blocked after: 0     │
    └──────────────────────┘  └──────────────────────┘
@@ -63,11 +63,11 @@ Tested on two environments with Virtax 0.1.25:
 
 | Branch | GCP (nested KVM) | OneProvider (bare metal + VM) |
 |---|---|---|
-| Disk-only | APPLIED, lock graph lost | APPLIED (24.0ms), lock graph lost |
-| Ordinary | BLOCKED, lock graph preserved | BLOCKED (60s), lock graph preserved, reader blocked |
-| Guarded | DEFERRED, lock graph preserved | DEFERRED (30.8ms, SQLSTATE 55P03), reader OK |
-| Terminate checkout | RECOVERED | RECOVERED (191.1ms), checkout aborted |
-| Cancel migration | RECOVERED | RECOVERED (169.3ms), checkout preserved |
+| Disk-only | APPLIED, lock graph lost | APPLIED (36.1ms), reader OK, lock graph lost |
+| Ordinary | BLOCKED, lock graph preserved | BLOCKED (60.2s, SQLSTATE 57014), lock graph preserved, reader blocked, 2 waiting sessions |
+| Guarded | DEFERRED, lock graph preserved | DEFERRED (25.9ms, SQLSTATE 55P03), reader OK, lock graph preserved |
+| Terminate checkout | RECOVERED | RECOVERED (200.5ms), checkout aborted |
+| Cancel migration | RECOVERED | RECOVERED (123.4ms), checkout preserved |
 
 All durations are **end-to-end latency** (include Virtax CLI overhead, guest process startup, and PostgreSQL connection establishment). Recovery times are measured by polling for actual recovery (blocked sessions → 0), not fixed sleeps.
 
@@ -113,24 +113,24 @@ bin/forklab cleanup
 ## Example Output
 
 ```
-Capturing Point A on mch_150bf370110a1a30bb0c
+Capturing Point A on mch_a1d060971c241952a38c
 Running disk-only
 Running guarded
 Running ordinary
-Capturing Point B on mch_53fafe2c71ae358e9619
+Capturing Point B on mch_90b454fd44205961203e
 Running terminate-checkout
 Running cancel-migration
 
 disk-only — APPLIED
-  End-to-end latency 24.0 ms
+  End-to-end latency 36.1 ms
 guarded — DEFERRED
-  End-to-end latency 30.8 ms
+  End-to-end latency 25.9 ms
 ordinary — BLOCKED
-  End-to-end latency 60145.3 ms
+  End-to-end latency 60221.8 ms
 terminate-checkout — RECOVERED
-  Recovery 191.1 ms
+  Recovery 200.5 ms
 cancel-migration — RECOVERED
-  Recovery 169.3 ms
+  Recovery 123.4 ms
 
 UNSAFE — the queued migration blocked an unrelated read.
 Disk-only restore missed the outage. NOWAIT deferred and the read succeeded.

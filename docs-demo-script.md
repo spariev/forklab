@@ -64,14 +64,14 @@ Branch 3: guarded    → memory fork + LOCK TABLE ... NOWAIT
 **Visual:** The HTML report (`results/report.html`), Stage 1 table, then scroll to the lock graph table.
 
 **Narration:**
-> "The disk-only restore applies the migration in 24 milliseconds — it lost the live transaction during crash recovery, so it never saw the contention. The memory forks preserve the lock graph: same backend PID 100, same held lock. On the ordinary fork the migration queues behind the checkout — and then an unrelated reader queues behind the migration. Two sessions blocked. The guarded fork detects the conflict in 31 milliseconds, defers with SQLSTATE 55P03, and the read succeeds."
+> "The disk-only restore applies the migration in 36 milliseconds — it lost the live transaction during crash recovery, so it never saw the contention. The memory forks preserve the lock graph: same backend PID 100, same held lock. On the ordinary fork the migration queues behind the checkout — and then an unrelated reader queues behind the migration. Two sessions blocked. The guarded fork detects the conflict in 26 milliseconds, defers with SQLSTATE 55P03, and the read succeeds."
 
 **On screen — Stage 1 table:**
 | Branch | Latency | Reader | Blocked | Lock graph | Result | SQLSTATE |
 |---|---|---|---|---|---|---|
-| disk-only | 24.0 ms | OK | 0 | Lost | APPLIED | — |
-| guarded | 30.8 ms | OK | 0 | Preserved | DEFERRED | 55P03 |
-| ordinary | 60.1 s | BLOCKED | 2 | Preserved | BLOCKED | 57014 |
+| disk-only | 36.1 ms | OK | 0 | Lost | APPLIED | — |
+| guarded | 25.9 ms | OK | 0 | Preserved | DEFERRED | 55P03 |
+| ordinary | 60.2 s | BLOCKED | 2 | Preserved | BLOCKED | 57014 |
 
 **On screen — the outage lock graph (Point B, ordinary fork). Show this table; it is more persuasive than any performance number:**
 | PID | Session | Lock mode | State | Blocked by |
@@ -90,15 +90,15 @@ Branch 3: guarded    → memory fork + LOCK TABLE ... NOWAIT
 **Visual:** Terminal: `Capturing Point B` on the blocked ordinary branch, then the two recovery forks. HTML Stage 2 table.
 
 **Narration:**
-> "Now we capture the outage mid-flight as Point B and fork it again to test recovery strategies — while the original system keeps suffering. Fork one terminates the blocking checkout. Fork two cancels the migration. Both clear the lock queue in under 200 milliseconds. But only canceling the migration preserves the customer's checkout."
+> "Now we capture the outage mid-flight as Point B and fork it again to test recovery strategies — while the original system keeps suffering. Fork one terminates the blocking checkout. Fork two cancels the migration. Both clear the lock queue in about 200 milliseconds. But only canceling the migration preserves the customer's checkout."
 
 **On screen — Stage 2 table:**
 | Strategy | Time to clear lock queue | Checkout | Blocked after | Result |
 |---|---|---|---|---|
-| terminate-checkout | 191.1 ms | aborted | 0 | RECOVERED |
-| cancel-migration | 169.3 ms | preserved | 0 | RECOVERED |
+| terminate-checkout | 200.5 ms | aborted | 0 | RECOVERED |
+| cancel-migration | 123.4 ms | preserved | 0 | RECOVERED |
 
-**Caution:** do NOT claim canceling is faster — 169 vs 191 ms is a single observation with CLI overhead. The result that matters: both restore availability; only one preserves the checkout. Label the metric "time to clear the lock queue" (measured by polling blocked sessions to zero, not a fixed sleep).
+**Caution:** do NOT claim canceling is faster — 123 vs 200 ms is a single observation with CLI overhead. The result that matters: both restore availability; only one preserves the checkout. Label the metric "time to clear the lock queue" (measured by polling blocked sessions to zero, not a fixed sleep).
 
 ---
 
