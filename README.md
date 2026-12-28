@@ -20,7 +20,7 @@ Everything in this repository was built during the Virtax Holiday Hackathon (Dec
 - **Stage 2 recovery engine** — captures a second point mid-outage and tests recovery strategies on independent forks
 - **Lock graph verification** — captures and compares `pg_locks` + `pg_blocking_pids()` graphs between source and forks, rather than asserting preservation
 - **SQLSTATE error classification** — distinguishes lock errors (`55P03`), timeouts (`57014`), SQL failures, and infrastructure errors
-- **HTML report generator** — visual comparison dashboard with source-vs-fork lock graph evidence
+- **HTML report generator** — visual comparison dashboard with SQLSTATE classification, source-vs-fork lock graph verdicts, and the verified blocking chain (pg_blocking_pids()) during the outage
 - **Golden image pattern** — pre-captured Virtax point with PostgreSQL + test data for fast experiment startup
 - **Resource manifest with failure tracking** — tracks all Virtax resources, retains failures, exits non-zero on incomplete cleanup
 

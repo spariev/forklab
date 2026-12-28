@@ -1,5 +1,13 @@
 # ForkLab — Technical Architecture
 
+> **Status: original design proposal.** This document describes the full envisioned
+> architecture, including planned features not yet implemented (Rails gem interface,
+> arbitrary user migrations, failed-request metrics, percentile latency, additional
+> recovery branches). The **README defines the implemented scope** for the hackathon
+> submission: a single-file Ruby runner (`bin/forklab`) executing a controlled
+> PostgreSQL lock-contention experiment with Stage 1 (migration safety) and Stage 2
+> (recovery) branches.
+
 > "Your migration passed CI. It passed staging. It passed against a copy of production data. It still caused an outage. ForkLab lets you discover that before deploying."
 
 ---

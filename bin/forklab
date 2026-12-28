@@ -20,7 +20,7 @@ require "time"
 require "cgi"
 
 module Forklab
-  VERSION = "0.2.0"
+  VERSION = "0.3.0"
   MANIFEST_PATH = File.expand_path("~/.forklab/manifest.json")
   GOLDEN_POINT_PATH = File.expand_path("~/golden-point-id")
   GOLDEN_NET_PATH = File.expand_path("~/golden-net-id")
@@ -62,14 +62,9 @@ module Forklab
 
   def self.cleanup
     items = manifest.fetch("resources")
-    # Older manifests recorded each copied boot disk immediately before its VM.
-    # Retain ownership on the VM even if removal has to be retried.
-    items.each_cons(2) do |disk, vm|
-      next unless disk["type"] == "disk" && vm["type"] == "machine"
-      vm["boot_disk"] ||= disk["id"]
-    end
-    owned = items.map { |r| r["boot_disk"] if r["type"] == "machine" }.compact
-    items.delete_if { |r| r["type"] == "disk" && owned.include?(r["id"]) }
+    # Older manifests recorded each copied boot disk as a separate entry next to
+    # its VM. Keep those entries: every resource is removed explicitly, and a
+    # disk already removed together with its machine (--disks all) counts as cleaned.
     save_manifest
     items.reverse.each do |resource|
       type, id = resource.values_at("type", "id")
@@ -88,8 +83,10 @@ module Forklab
           raise "Unknown resource type #{type}"
         end
       rescue StandardError => e
-        warn "Failed to remove #{type} #{id}: #{e.message}"
-        next
+        unless type == "disk" && e.message.match?(/not found|no such/i)
+          warn "Failed to remove #{type} #{id}: #{e.message}"
+          next
+        end
       end
       items.delete(resource)
       save_manifest
@@ -108,7 +105,8 @@ module Forklab
   def self.graph_verdict(branch)
     source, fork = branch.values_at("source_graph", "fork_graph")
     return "Unknown" unless source && !source.empty? && fork
-    source == fork ? "Preserved" : "Lost"
+    return "Preserved" if source == fork
+    fork.empty? ? "Lost" : "Changed"
   end
 
   def self.verdict(report)
@@ -134,16 +132,29 @@ module Forklab
     table = lambda do |branches, recovery|
       headers = recovery ? ["Strategy", "Recovery time (ms)", "Checkout"] :
                            ["Branch", "End-to-end latency (ms)", "Reader"]
-      headers += ["Blocked sessions", "Lock graph", "Result", "Error"]
+      headers += ["Blocked sessions", "Lock graph", "Result", "SQLSTATE", "Error"]
       rows = branches.map do |b|
         r = b.fetch("result")
         cells = recovery ? [b["name"], r["recovery_time_ms"], r["checkout_status"]] :
                            [b["name"], r["duration_ms"], r["reader"]]
-        cells += [r["blocked_sessions"], graph_verdict(b), r["status"], r["error"]]
+        cells += [r["blocked_sessions"], graph_verdict(b), r["status"], r["sqlstate"], r["error"]]
         "<tr>" + cells.map { |c| "<td>#{escape.call(c)}</td>" }.join + "</tr>"
       end
       "<table><tr>" + headers.map { |h| "<th>#{h}</th>" }.join + "</tr>" + rows.join + "</table>"
     end
+    graph_table = lambda do |branch|
+      rows = branch.fetch("outage_graph").map do |row|
+        blockers = (row["blockers"] || []).join(", ")
+        cells = [row["pid"], row["application_name"], row["mode"],
+                 row["granted"] ? "granted" : "WAITING",
+                 blockers.empty? ? "—" : blockers]
+        "<tr>" + cells.map { |c| "<td>#{escape.call(c)}</td>" }.join + "</tr>"
+      end
+      "<h3>Lock graph during the outage — #{escape.call(branch["name"])} fork (captured as Point B)</h3>" \
+        "<table><tr><th>PID</th><th>Session</th><th>Lock mode</th><th>State</th><th>Blocked by PID</th></tr>" \
+        + rows.join + "</table>"
+    end
+    outage = results.fetch("branches", []).select { |b| b["outage_graph"] }
     recovery = results.fetch("stage2_branches", [])
     html = <<~HTML
       <!doctype html>
@@ -161,10 +172,13 @@ module Forklab
       <h2>Stage 1 · Migration safety</h2>
       <p>Migration latency includes Virtax CLI overhead. Blocked sessions count distinct waiters on orders at observation time.</p>
       #{table.call(results.fetch("branches"), false)}
+      #{outage.map { |b| graph_table.call(b) }.join("\n")}
       #{unless recovery.empty?
           "<h2>Stage 2 · Recovery</h2>" + table.call(recovery, true)
         end}
-      <p>Lock graphs compare the source immediately before capture with each fork before intervention.</p>
+      <p>Lock graphs compare the source immediately before capture with each fork before intervention.
+      The outage table shows the blocking chain verified with pg_blocking_pids() on the ordinary fork;
+      Stage 2 forks preserved the same graph (see Lock graph column).</p>
       </body></html>
     HTML
     File.write(output_path, html)
@@ -221,10 +235,11 @@ module Forklab
       immediate(branch(point, graph, "disk-only", cold: true), false)
       immediate(branch(point, graph, "guarded"), true)
       ordinary(branch(point, graph, "ordinary"))
-      generate_report
-      (@resources[:branches] + @resources[:stage2_branches]).none? do |b|
+      report = generate_report
+      clean = (@resources[:branches] + @resources[:stage2_branches]).none? do |b|
         %w[FAILED STILL_BLOCKED].include?(b[:result][:status])
       end
+      clean && !Forklab.verdict(report).start_with?("Inconclusive")
     ensure
       puts "Run 'bin/forklab cleanup' to remove tracked resources."
     end
@@ -443,10 +458,8 @@ module Forklab
       branch[:result] = result
       verify_column(id, result)
       result[:blocked_sessions] = blocked(graph_on(id))
-      if guarded
-        raise "Reader returned no row" if sql(id, READ, timeout: 3).empty?
-        result[:reader] = "OK"
-      end
+      raise "Reader returned no row" if sql(id, READ, timeout: 3).empty?
+      result[:reader] = "OK"
     rescue SqlFailure => e
       branch[:result] = failure(e)
     end
@@ -580,15 +593,17 @@ module Forklab
       FileUtils.mkdir_p("results")
       json = JSON.pretty_generate(report)
       File.write("results/report.json", json)
-      html_path = Forklab.generate_html_report(JSON.parse(json), "results/report.html")
+      parsed = JSON.parse(json)
+      html_path = Forklab.generate_html_report(parsed, "results/report.html")
       (@resources[:branches] + @resources[:stage2_branches]).each do |b|
         r = b.fetch(:result)
         puts "#{b[:name]} — #{r[:status]} #{r[:error]}"
         puts "  End-to-end latency #{r[:duration_ms]} ms" if r[:duration_ms]
         puts "  Recovery #{r[:recovery_time_ms]} ms" if r[:recovery_time_ms]
       end
-      puts Forklab.verdict(JSON.parse(json))
+      puts Forklab.verdict(parsed)
       puts "Reports saved to results/report.json and #{html_path}"
+      parsed
     end
   end
 end
