@@ -2,160 +2,140 @@
 
 **Your migration passed CI. It passed staging. It passed against a copy of production data. It still caused an outage. ForkLab lets you discover that before deploying.**
 
-ForkLab tests database migrations against a **live** application state using [Virtax](https://virtax.dev) memory-level VM forks — not disk-level restores.
+ForkLab tests database migrations against a **live** PostgreSQL state using [Virtax](https://virtax.dev) memory-level VM forks — not disk-level restores.
 
 ## The Problem
 
-Disk-level database branching (Neon, FN2, ZFS snapshots, pg_basebackup) captures data at rest. They cannot capture:
+Disk-level database branching (Neon, FN2, ZFS snapshots, pg_basebackup) captures data at rest. A disk restore can reproduce lock contention if you recreate the workload — but it loses the *particular* in-flight transaction and lock queue present at capture time.
 
-- In-flight transactions and their locks
-- Lock wait queues
-- The postmaster's shared memory state
-- Warm buffer caches
-
-A migration that takes 0.29ms against a restored backup can block every request on a live database because of lock contention from an open transaction. Disk-level tools miss this entirely.
+A migration that applies instantly against a restored backup can block every request on a live database because of lock contention from an open transaction. Disk-level tools structurally cannot capture this state.
 
 ## What Is New (Built During the Hackathon)
 
 Everything in this repository was built during the Virtax Holiday Hackathon (Dec 21 – Jan 2):
 
 - **Virtax CLI wrapper** (`bin/forklab`) — Ruby wrapper around `vx` for capture, fork, exec, and cleanup operations
-- **Lock contention generator** — deterministic creation of row-level lock contention using detached (`setsid`) background transactions
+- **Deterministic lock contention generator** — detached (`setsid`) background transactions with `application_name` tracking
 - **Three-branch experiment engine** — disk-only cold boot vs. memory fork with ordinary migration vs. memory fork with guarded migration (`LOCK TABLE NOWAIT`)
-- **Stage 2 recovery engine** — captures a second point mid-outage and tests recovery strategies (terminate checkout, cancel migration) on independent forks
-- **HTML report generator** — visual comparison dashboard generated from experiment results
+- **Stage 2 recovery engine** — captures a second point mid-outage and tests recovery strategies on independent forks
+- **Lock graph verification** — captures and compares `pg_locks` + `pg_blocking_pids()` graphs between source and forks, rather than asserting preservation
+- **SQLSTATE error classification** — distinguishes lock errors (`55P03`), timeouts (`57014`), SQL failures, and infrastructure errors
+- **HTML report generator** — visual comparison dashboard with source-vs-fork lock graph evidence
 - **Golden image pattern** — pre-captured Virtax point with PostgreSQL + test data for fast experiment startup
-- **Crash-safe resource manifest** — tracks all Virtax resources for reliable cleanup even if the process is killed
-
-## Smoke Test Results
-
-Tested on two environments:
-
-| | GCP (nested KVM) | OneProvider (bare metal + VM) |
-|---|---|---|
-| Virtax version | 0.1.22 | 0.1.25 |
-| Disk-only | APPLIED (18.7ms) | APPLIED (17.9ms) |
-| Ordinary | BLOCKED (10s) | BLOCKED (10s) |
-| Guarded | DEFERRED (20.7ms) | DEFERRED (22.0ms) |
-| Lock graph preserved | Yes | Yes |
-| Backend PIDs preserved | Yes | Yes (69, 73, 79) |
-
-### Stage 2 Recovery Results
-
-| Strategy | Recovery Time | Checkout | Blocked After |
-|---|---|---|---|
-| Terminate checkout | 2,183ms | Aborted | 0 |
-| Cancel migration | 2,182ms | **Preserved** | 0 |
+- **Resource manifest with failure tracking** — tracks all Virtax resources, retains failures, exits non-zero on incomplete cleanup
 
 ## How It Works
 
 ```
 1. Fork from golden image (pre-loaded PostgreSQL + 10k rows)
-2. Create lock contention (detached checkout transaction + blocking ALTER TABLE)
-3. Capture Virtax point mid-contention
-4. Stage 1 — Fork three ways from the same point:
+2. Start checkout transaction (holds row lock on orders)
+3. Capture Point A — checkout holding lock, NO migration queued yet
+4. Stage 1 — Fork three ways from Point A:
    ┌─────────────────┐  ┌──────────────────┐  ┌──────────────────┐
    │ Disk-only       │  │ Ordinary         │  │ Guarded          │
    │ (cold boot from │  │ (memory fork +   │  │ (memory fork +   │
-   │  disk copy, no  │  │  ALTER TABLE)    │  │  LOCK NOWAIT)    │
-   │  memory state)  │  │                  │  │                  │
+   │  disk copy, no  │  │  ALTER TABLE +   │  │  LOCK NOWAIT +   │
+   │  memory state)  │  │  reader query)   │  │  reader query)   │
    ├─────────────────┤  ├──────────────────┤  ├──────────────────┤
+   │ Checkout: GONE  │  │ Checkout: ALIVE  │  │ Checkout: ALIVE  │
+   │ (crash recovery)│  │ (PID preserved)  │  │ (PID preserved)  │
    │ Migration:      │  │ Migration:       │  │ Migration:       │
-   │ APPLIED (18ms)  │  │ BLOCKED (10s)    │  │ DEFERRED (22ms)  │
-   │ No lock queue   │  │ Lock queue forms │  │ No lock queue    │
-   │ Checkout: gone  │  │ Checkout: alive  │  │ Checkout: alive  │
+   │ APPLIED         │  │ BLOCKED          │  │ DEFERRED         │
+   │ Reader: OK      │  │ Reader: BLOCKED  │  │ Reader: OK       │
+   │ Lock graph:     │  │ Lock graph:      │  │ Lock graph:      │
+   │   LOST          │  │   PRESERVED      │  │   PRESERVED      │
    └─────────────────┘  └──────────────────┘  └──────────────────┘
-5. Stage 2 — Capture second point mid-outage, fork recovery strategies:
+5. Stage 2 — On the blocked ordinary branch, capture Point B mid-outage.
+   Fork recovery strategies:
    ┌──────────────────────┐  ┌──────────────────────┐
    │ Terminate checkout   │  │ Cancel migration     │
-   │ Recovery: 2,183ms    │  │ Recovery: 2,182ms    │
+   │ Recovery: ~191ms     │  │ Recovery: ~169ms     │
    │ Checkout: aborted    │  │ Checkout: preserved  │
    │ Blocked after: 0     │  │ Blocked after: 0     │
    └──────────────────────┘  └──────────────────────┘
 ```
 
-The memory fork preserves the exact lock graph — same backend PIDs, same lock modes, same granted/ungranted states. The disk-only cold boot does not.
+The memory fork preserves the lock graph — verified by comparing `pg_locks` entries and `pg_blocking_pids()` relationships between source and fork. The disk-only cold boot loses it during crash recovery.
+
+## Test Results
+
+Tested on two environments with Virtax 0.1.25:
+
+| Branch | GCP (nested KVM) | OneProvider (bare metal + VM) |
+|---|---|---|
+| Disk-only | APPLIED, lock graph lost | APPLIED (24.0ms), lock graph lost |
+| Ordinary | BLOCKED, lock graph preserved | BLOCKED (60s), lock graph preserved, reader blocked |
+| Guarded | DEFERRED, lock graph preserved | DEFERRED (30.8ms, SQLSTATE 55P03), reader OK |
+| Terminate checkout | RECOVERED | RECOVERED (191.1ms), checkout aborted |
+| Cancel migration | RECOVERED | RECOVERED (169.3ms), checkout preserved |
+
+All durations are **end-to-end latency** (include Virtax CLI overhead, guest process startup, and PostgreSQL connection establishment). Recovery times are measured by polling for actual recovery (blocked sessions → 0), not fixed sleeps.
 
 ## Usage
 
-```bash
-# Set Virtax API credentials
-export VIRTAX_API="10.0.2.15"
-export VIRTAX_API_KEY="your-api-key"
+### Prerequisites
 
-# Run the full experiment (Stage 1 + Stage 2)
+- Ruby 3.2+
+- `vx` CLI installed and authenticated against a running Virtax cluster
+- Virtax 0.1.25 (tested); single-node cluster is sufficient
+
+### Golden Image Setup (optional, for faster experiments)
+
+The golden image is a pre-captured Virtax point with PostgreSQL and test data already loaded. To create one:
+
+```bash
+# Boot a PostgreSQL VM, set up testdb + orders table + 10k rows, then:
+vx machine capture <machine-id> --name golden-image --json | jq -r .id > ~/golden-point-id
+vx network list --json | jq -r '.[0].id' > ~/golden-net-id
+```
+
+If `~/golden-point-id` doesn't exist, ForkLab falls back to building from scratch (slower but works).
+
+### Running the Experiment
+
+```bash
+export VIRTAX_API="10.0.2.15"        # Your Virtax control plane API
+export VIRTAX_API_KEY="your-api-key"  # From .virtax-state/api-key
+
+# Full experiment (Stage 1 + Stage 2)
 bin/forklab demo
 
-# Run Stage 1 only (faster)
+# Stage 1 only (faster)
 bin/forklab demo --stage1
 
 # Regenerate HTML report from last results
 bin/forklab report
 
-# Clean up all Virtax resources
+# Clean up all tracked Virtax resources
 bin/forklab cleanup
 ```
-
-## Requirements
-
-- Ruby 3.2+
-- `vx` CLI installed and authenticated
-- A running Virtax cluster (single node is fine)
-- Tested with Virtax 0.1.22 and 0.1.25
-- Tested on GCP nested KVM and bare metal with QEMU/KVM guest VM
 
 ## Example Output
 
 ```
-=== ForkLab: Migration safety experiment ===
+Capturing Point A on mch_150bf370110a1a30bb0c
+Running disk-only
+Running guarded
+Running ordinary
+Capturing Point B on mch_53fafe2c71ae358e9619
+Running terminate-checkout
+Running cancel-migration
 
-[1/6] Setting up from golden image...
-  Golden point: pnt_2e06d454811dfedf2dac
-  Source machine: mch_66922eef0087ff9e2773 (from golden)
-  PostgreSQL ready (pre-loaded)
+disk-only — APPLIED
+  End-to-end latency 24.0 ms
+guarded — DEFERRED
+  End-to-end latency 30.8 ms
+ordinary — BLOCKED
+  End-to-end latency 60145.3 ms
+terminate-checkout — RECOVERED
+  Recovery 191.1 ms
+cancel-migration — RECOVERED
+  Recovery 169.3 ms
 
-[2/6] Creating lock contention...
-  Ungranted locks: 1
-  Sessions waiting: 1
+UNSAFE — the queued migration blocked an unrelated read.
+Disk-only restore missed the outage. NOWAIT deferred and the read succeeded.
 
-[3/6] Capturing point mid-contention...
-  Point: pnt_de903a5ff4a2a3f468ac (ready)
-
-[4/6] Stage 1: Predict the outage...
-  Branch: disk-only restore...
-    Checkout transactions: 0 (expected: 0)
-    Migration: APPLIED in 17.9ms
-  Branch: ordinary (memory fork)...
-    PIDs: 69,73,79 | Ungranted locks: 1
-    Migration: BLOCKED (timeout 10050.3ms)
-    Blocked sessions: 1
-  Branch: guarded (memory fork)...
-    PIDs: 69,73,79 | Ungranted locks: 1
-    Migration: DEFERRED after 22.0ms
-    Blocked sessions: 1
-
-[5/6] Stage 2: Recovery strategies...
-  Recovery point: pnt_10978cab305d932ebf57
-  Recovery: terminate-checkout...
-    Recovery: 2183.2ms | Blocked: 0 | Checkout: aborted
-  Recovery: cancel-migration...
-    Recovery: 2182.3ms | Blocked: 0 | Checkout: preserved
-
-[6/6] Generating report...
-  JSON: results/report.json
-  HTML: results/report.html
-
-=== Summary ===
-
-  disk-only       APPLIED    (17.9ms) — 0 blocked
-  ordinary        BLOCKED    (10050.3ms) — 1 blocked
-  guarded         DEFERRED   (22.0ms) — 1 blocked
-
-  Stage 2 — Recovery:
-  terminate-checkout   RECOVERED       2183.2ms — checkout aborted
-  cancel-migration     RECOVERED       2182.3ms — checkout preserved
-
-  Verdict: UNSAFE — disk-only missed it, memory fork caught it, guarded deferred safely.
+Reports saved to results/report.json and results/report.html
 ```
 
 ## Project Structure
@@ -163,14 +143,19 @@ bin/forklab cleanup
 ```
 forklab/
 ├── bin/
-│   └── forklab          # Single-file experiment runner (~500 lines)
+│   └── forklab              # Single-file experiment runner (~600 lines)
 ├── results/
-│   ├── report.json      # Last experiment results (JSON)
-│   └── report.html      # Last experiment report (HTML dashboard)
-├── docs-architecture.md # Full technical architecture document
-├── LICENSE              # MIT
-└── README.md           # This file
+│   ├── report.json          # Last experiment results (JSON with lock graphs)
+│   └── report.html          # Last experiment report (HTML dashboard)
+├── docs-architecture.md     # Full technical architecture document
+├── docs-demo-script.md      # 3-minute demo video script
+├── LICENSE                  # MIT
+└── README.md                # This file
 ```
+
+## Scope
+
+ForkLab is a **controlled PostgreSQL migration experiment** with a built-in workload and migration. It demonstrates that memory-level VM forks preserve live transaction state that disk-level restores lose. It does not yet accept arbitrary user migrations or connect to arbitrary applications — that's the roadmap.
 
 ## Built For
 
