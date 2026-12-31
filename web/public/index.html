@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ForkLab · PostgreSQL migration safety on Virtax</title>
+<meta name="description" content="Fork a running PostgreSQL database on Virtax. Compare a cold boot, a guarded migration and an ordinary migration. Inspect the live lock queue and test two recovery strategies.">
+<link rel="icon" href="/mark.svg"><link rel="stylesheet" href="/app.css"><script defer src="/app.js"></script>
+</head>
+<body>
+<header><nav class="wrap">
+<div class="identity"><img src="/mark.svg" width="34" height="34" alt=""><b>ForkLab</b><span>Built on <strong>Virtax</strong></span></div>
+<div class="links"><button id="help">How it works</button><a id="openlog" href="#log"><i data-icon="terminal"></i>Run log</a><span id="health" role="status">Connecting</span></div>
+</nav></header>
+<main class="wrap">
+<div class="hero">
+<div><div class="overline"><i data-icon="database"></i>PostgreSQL 16 <span>/</span> Migration safety</div>
+<h1>Can adding a column block a read?</h1>
+<p>Checkout locks order 1. Find out why a customer reading order 2 has to wait.</p>
+<code class="sql"><b>ALTER TABLE</b> orders <b>ADD COLUMN</b> <span id="column">priority_shipping</span> <b>TEXT</b>;</code></div>
+<div class="launch"><button id="run" disabled><i data-icon="play"></i><span>Run live experiment</span></button><small id="estimate">About 70 seconds · 6 VMs</small></div>
+</div>
+<div id="alert" role="alert" hidden></div>
+<section id="live" hidden>
+<div class="between"><strong id="activity" role="status"></strong><code id="timer"></code></div>
+<progress max="60" value="0" aria-label="Original migration timeout"></progress>
+<div class="between"><p id="activityDetail"></p><button id="switch">View previous result</button></div>
+</section>
+<div class="between runhead"><div><strong id="snapshot">Loading experiment</strong><span id="stamp"></span></div>
+<button id="download" disabled><i data-icon="download"></i>Download JSON</button></div>
+<section class="panel" aria-label="Interactive lock graph">
+<div class="between graphhead"><h2><i data-icon="network"></i>Lock graph</h2>
+<div class="seg" role="group" aria-label="Inspect capture point"><button id="a">Point A<span> · Checkout</span></button><button id="b">Point B<span> · Outage</span></button></div></div>
+<div id="graph"></div>
+<div class="explain"><i data-icon="info"></i><span id="explain"></span></div>
+</section>
+<section class="block">
+<div class="section-title"><span>01</span><h2>Migration strategies</h2><small>From Point A</small></div>
+<div class="table-wrap">
+<table aria-label="Comparison of migration strategies">
+<thead><tr><th>Branch</th><th>Lock graph</th><th>Migration</th><th>Reader</th><th>Waiting</th><th>Latency</th><th>SQLSTATE</th></tr></thead>
+<tbody id="strategies"></tbody></table>
+</div>
+<p class="note">Latency includes Virtax CLI overhead. Waiting sessions are counted on <code>orders</code> at observation time.</p>
+</section>
+<section class="block">
+<div class="section-title"><span>02</span><h2>Recovery strategies</h2><small>From Point B</small></div>
+<div class="table-wrap">
+<table aria-label="Comparison of recovery strategies">
+<thead><tr><th>Action</th><th>Initial graph</th><th>Checkout</th><th>Waiting after</th><th>Queue cleared in</th><th>Result</th></tr></thead>
+<tbody id="recoveries"></tbody></table>
+</div>
+<p class="note">Time to clear the queue ends at zero waiters. ForkLab then verifies the reader and schema separately.</p>
+</section>
+<details id="log"><summary><i data-icon="terminal"></i>Experiment log<span id="logMeta"></span></summary><ol id="timeline"></ol></details>
+<footer><span>ForkLab <span> / </span> Virtax Holiday Hackathon</span><a href="https://virtax.dev" target="_blank" rel="noopener">Explore Virtax <i data-icon="external"></i></a></footer>
+</main>
+<dialog id="guide" aria-labelledby="guide-title"><div class="between"><h2 id="guide-title">How ForkLab works</h2><button id="close" aria-label="Close guide"><i data-icon="close"></i></button></div>
+<p>This is a real experiment on a shared Virtax server. It uses synthetic orders, a fixed migration and a PostgreSQL client inside each VM.</p>
+<h3>Point A · An open checkout</h3><p>Checkout selects order 1 <code>FOR UPDATE</code> and keeps the transaction open. Virtax captures the machine. A cold boot gets a disk copy. Two memory forks also resume the checkout.</p>
+<h3>Why order 2 waits</h3><p>The migration needs an exclusive table lock. When it queues, a new reader can get stuck behind it, even on another row. The guarded branch uses <code>LOCK TABLE … NOWAIT</code> to defer instead.</p>
+<h3>Point B · The blocked queue</h3><p>Virtax captures the blocked machine. ForkLab checks that both recovery forks have the same PostgreSQL process IDs, lock modes and blockers before trying a different action in each.</p>
+<p>The ordinary branch runs until its 60-second timeout. ForkLab removes the experiment machines and points, then publishes the verified result. Visitors can watch the same run together.</p>
+</dialog>
+<noscript>Enable JavaScript to watch the experiment and inspect the graph.</noscript>
+</body></html>

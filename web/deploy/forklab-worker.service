@@ -1,0 +1,30 @@
+[Unit]
+Description=ForkLab fixed PostgreSQL experiment worker
+After=network-online.target virtax-single-node.service
+Wants=network-online.target
+
+[Service]
+User=forklab
+StateDirectory=forklab
+WorkingDirectory=/var/lib/forklab
+Environment=HOME=/var/lib/forklab PATH=/opt/forklab/bin:/usr/bin:/bin
+EnvironmentFile=/etc/forklab/worker.env
+LoadCredential=worker:/etc/forklab/worker.key
+LoadCredential=virtax:/home/deploy/virtax-one/.virtax-state/api-key
+ExecStart=/usr/bin/python3 -u /opt/forklab/web/worker.py
+Restart=always
+RestartSec=15
+TimeoutStopSec=15
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectHome=true
+ProtectSystem=strict
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+UMask=0077
+MemoryMax=512M
+
+[Install]
+WantedBy=multi-user.target

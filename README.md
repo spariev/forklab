@@ -4,6 +4,8 @@
 
 ForkLab tests database migrations against a **live** PostgreSQL state using [Virtax](https://virtax.dev) memory-level VM forks — not disk-level restores.
 
+**[Run the live experiment](https://163.172.104.190/)** · No installation required. Allow about 70 seconds. Select Point A or Point B, inspect the sessions and download the measured results. If a run is in progress, you can follow it or inspect the last verified report.
+
 ## The Problem
 
 Disk-level database branching (Neon, FN2, ZFS snapshots, pg_basebackup) captures data at rest. A disk restore can reproduce lock contention if you recreate the workload — but it loses the *particular* in-flight transaction and lock queue present at capture time.
@@ -23,6 +25,7 @@ Everything in this repository was built during the Virtax Holiday Hackathon (Dec
 - **HTML report generator** — visual comparison dashboard with SQLSTATE classification, source-vs-fork lock graph verdicts, and the verified blocking chain (pg_blocking_pids()) during the outage
 - **Golden image pattern** — pre-captured Virtax point with PostgreSQL + test data for fast experiment startup
 - **Resource manifest with failure tracking** — tracks all Virtax resources, retains failures, exits non-zero on incomplete cleanup
+- **[Live dashboard](web/README.md)** — streams the Ruby runner's observations to all viewers, compares the lock graphs, and publishes a new result only after verification and cleanup
 
 ## How It Works
 
@@ -144,6 +147,7 @@ Reports saved to results/report.json and results/report.html
 forklab/
 ├── bin/
 │   └── forklab              # Single-file experiment runner (~600 lines)
+├── web/                    # Live dashboard, coordinator, worker and service files
 ├── results/
 │   ├── report.json          # Last experiment results (JSON with lock graphs)
 │   └── report.html          # Last experiment report (HTML dashboard)
@@ -156,6 +160,8 @@ forklab/
 ## Scope
 
 ForkLab is a **controlled PostgreSQL migration experiment** with a built-in workload and migration. It demonstrates that memory-level VM forks preserve live transaction state that disk-level restores lose. It does not yet accept arbitrary user migrations or connect to arbitrary applications — that's the roadmap.
+
+The committed report, video and live dashboard come from separate runs. Each uses its own timings and VM identifiers. The test compares lock state and reader outcomes. Single-run timings do not establish which recovery strategy is faster.
 
 ## Built For
 

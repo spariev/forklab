@@ -1,0 +1,28 @@
+[Unit]
+Description=ForkLab public dashboard coordinator
+After=network.target
+
+[Service]
+User=forklab
+StateDirectory=forklab
+WorkingDirectory=/var/lib/forklab
+EnvironmentFile=/etc/forklab/web.env
+LoadCredential=worker:/etc/forklab/worker.key
+ExecStart=/opt/forklab-venv/bin/python -u /opt/forklab/web/server.py
+Restart=always
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectHome=true
+ProtectSystem=strict
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_UNIX
+IPAddressDeny=any
+IPAddressAllow=localhost
+UMask=0077
+MemoryMax=320M
+
+[Install]
+WantedBy=multi-user.target

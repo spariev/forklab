@@ -1,0 +1,6 @@
+[Unit]
+Description=Renew ForkLab HTTPS certificate
+
+[Service]
+Type=oneshot
+ExecStart=/opt/forklab-venv/bin/certbot renew --cert-name forklab-demo --quiet --deploy-hook "systemctl reload nginx"

@@ -212,7 +212,8 @@ module Forklab
     READ = "SELECT * FROM orders WHERE id = 2"
     PSQL = %w[psql -X -qAt -v ON_ERROR_STOP=1 -v VERBOSITY=verbose -U postgres].freeze
 
-    def initialize(stage1_only: false)
+    def initialize(stage1_only: false, &progress)
+      @progress = progress
       @stage1_only = stage1_only
       @resources = { branches: [], stage2_branches: [] }
     end
@@ -232,8 +233,11 @@ module Forklab
       end
       raise "Checkout lock unavailable" unless graph
       point = capture(source, "A")
+      @progress&.call("captured-a", point: point, graph: graph, column: @column)
       immediate(branch(point, graph, "disk-only", cold: true), false)
+      @progress&.call("migration", @resources[:branches].last)
       immediate(branch(point, graph, "guarded"), true)
+      @progress&.call("migration", @resources[:branches].last)
       ordinary(branch(point, graph, "ordinary"))
       report = generate_report
       clean = (@resources[:branches] + @resources[:stage2_branches]).none? do |b|
@@ -319,6 +323,7 @@ module Forklab
 
     def branch(point, graph, name, cold: false, recovery: false)
       puts "Running #{name}"
+      @progress&.call("starting", name: name)
       id = machine(name, point, cold: cold)
       fork = graph_on(id)
       data = { name: name, fork_id: id, point_id: point, source_graph: graph, fork_graph: fork,
@@ -498,6 +503,7 @@ module Forklab
       end
 
       if branch[:outage_graph]
+        @progress&.call("blocked", branch)
         point = capture(id, "B") unless @stage1_only
         # Observe the original client's timeout independently of recovery work.
         # Start only after capture so a suspended guest cannot break vx exec.
@@ -512,9 +518,12 @@ module Forklab
           outcome.merge(duration_ms: elapsed(start))
         end
         if point
+          @progress&.call("captured-b", point: point)
           %w[terminate-checkout cancel-migration].each do |name|
             recovery(branch(point, branch[:outage_graph], name, recovery: true), job, reader)
+            @progress&.call("recovery", @resources[:stage2_branches].last)
           end
+          @progress&.call("observing", {})
         end
         result = monitor.value
       else
